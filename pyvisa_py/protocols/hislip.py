@@ -90,6 +90,10 @@ ERRORMESSAGE: Dict[int, str] = {
 }
 ERRORCODE: Dict[str, int] = {value: key for (key, value) in ERRORMESSAGE.items()}
 
+# VISA access keys are at most 256 bytes including the terminating NUL; HiSLIP
+# lock strings are kept within the same limit.
+MAX_LOCK_STRING_LENGTH = 255
+
 LOCKCONTROLCODE: Dict[str, int] = {
     "release": 0,
     "request": 1,
@@ -1529,10 +1533,12 @@ class Instrument:
             )
         return struct.unpack("!Q", response.payload)[0]
 
-    def async_lock_info(self) -> int:
+    def async_lock_status(self) -> Tuple[int, int]:
         """
         perform an AsyncLockInfo transaction.
-        returns the exclusive_lock from the AsyncLockInfoResponse packet.
+        returns (exclusive_lock, clients_holding_locks) from the
+        AsyncLockInfoResponse packet: whether an exclusive lock is granted
+        (0 or 1) and how many clients hold a lock (exclusive or shared).
         """
         # async_lock_info transaction:
         #     C->S: AsyncLockInfo
@@ -1543,9 +1549,14 @@ class Instrument:
             0,
             expected_response="AsyncLockInfoResponse",
         )
-        # TODO if you want to support shared locks, you may need to
-        # interpret `clients_holding_locks `
-        return response.control_code
+        return response.control_code, response.message_parameter
+
+    def async_lock_info(self) -> int:
+        """
+        perform an AsyncLockInfo transaction.
+        returns the exclusive_lock from the AsyncLockInfoResponse packet.
+        """
+        return self.async_lock_status()[0]
 
     def async_lock_request(self, timeout_ms: int, lock_string: str = "") -> str:
         """
