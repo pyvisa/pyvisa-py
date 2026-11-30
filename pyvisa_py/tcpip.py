@@ -405,6 +405,10 @@ class TCPIPInstrHiSLIP(Session):
 
         """
         send_end_en, _ = self.get_attribute(ResourceAttribute.send_end_enabled)
+        # A read interrupted by Ctrl-C leaves the device mid-response; clear it
+        # before the next message (Instrument.send would do so as well).
+        if self.interface.resync_if_needed():
+            self._update_feature_attributes()
         self.interface.send(data, send_end=bool(send_end_en))
 
         return len(data), StatusCode.success

@@ -49,3 +49,20 @@ def test_send_rejects_unusable_max_msg_size():
 
     with pytest.raises(RuntimeError):
         instrument.send(b"abc")
+
+
+def test_send_clears_device_first_after_interrupted_read():
+    calls = []
+    instrument = make_instrument()
+    instrument._needs_resync = True
+    instrument._clear_device_and_resync = MagicMock(
+        side_effect=lambda **_: calls.append("clear")
+    )
+    instrument._send_data_end_packet = MagicMock(
+        side_effect=lambda _: calls.append("send")
+    )
+
+    instrument.send(b"abc")
+
+    assert calls == ["clear", "send"]
+    assert instrument._needs_resync is False

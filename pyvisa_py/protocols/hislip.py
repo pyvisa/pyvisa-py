@@ -584,20 +584,19 @@ class AsyncChannel:
         with self._state_lock:
             self._device_clear_in_progress = False
 
-    def request(
+    def submit(
         self,
         msg_type: str,
         control_code: int,
         message_parameter: int,
         payload: bytes = b"",
         expected_response: Optional[str] = None,
-    ) -> AsyncMessage:
+    ) -> _PendingRequest:
+        """Send a request and return a handle to wait for its response."""
         if expected_response is None:
             raise ValueError("expected_response is required for async requests")
 
-        timeout = self._sock.gettimeout()
         pending = _PendingRequest(expected_response)
-
         try:
             with self._send_lock:
                 with self._state_lock:
@@ -622,8 +621,23 @@ class AsyncChannel:
                         terminal=True,
                     )
                     raise
+        except BaseException:
+            self._abandon(pending)
+            raise
+        return pending
 
-            deadline = None if timeout is None else time.monotonic() + float(timeout)
+    def wait(
+        self, pending: _PendingRequest, abandon_on_interrupt: bool = True
+    ) -> AsyncMessage:
+        """Wait for the response to a submitted request.
+
+        If the wait is cut short, the request is abandoned (its late response
+        is discarded), except that with 'abandon_on_interrupt' False a
+        KeyboardInterrupt leaves it pending so the caller can wait again.
+        """
+        timeout = self._sock.gettimeout()
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
+        try:
             with self._state_lock:
                 while not pending.done:
                     if deadline is None:
@@ -643,10 +657,31 @@ class AsyncChannel:
                 response = pending.response
                 assert response is not None
                 return response
-        finally:
-            with self._state_lock:
-                if not pending.done:
-                    pending.abandoned = True
+        except KeyboardInterrupt:
+            if abandon_on_interrupt:
+                self._abandon(pending)
+            raise
+        except BaseException:
+            self._abandon(pending)
+            raise
+
+    def _abandon(self, pending: _PendingRequest) -> None:
+        with self._state_lock:
+            if not pending.done:
+                pending.abandoned = True
+
+    def request(
+        self,
+        msg_type: str,
+        control_code: int,
+        message_parameter: int,
+        payload: bytes = b"",
+        expected_response: Optional[str] = None,
+    ) -> AsyncMessage:
+        pending = self.submit(
+            msg_type, control_code, message_parameter, payload, expected_response
+        )
+        return self.wait(pending)
 
     def _read_exact(self, size: int) -> bytes:
         data = bytearray()
@@ -858,6 +893,20 @@ class Instrument:
     connection to the instrument at the specified IP address.
     """
 
+    # Set when a receive() was aborted by KeyboardInterrupt; the next outgoing
+    # message first runs a device clear (see resync_if_needed).
+    _needs_resync: bool = False
+
+    # Progress of an interrupted device-clear handshake, so that a retry
+    # resumes where it stopped instead of repeating steps the server has
+    # already seen (a second AsyncDeviceClear during a clear is never
+    # acknowledged). 0: not started, 1: AsyncDeviceClear sent, 2: it was
+    # acknowledged, 3: DeviceClearComplete sent.
+    _resync_stage: int = 0
+    _resync_pending: Optional[_PendingRequest] = None
+    _resync_feature: int = 0
+    _resync_ack: Optional[int] = None
+
     def __init__(
         self,
         ip_addr: str,
@@ -1036,6 +1085,7 @@ class Instrument:
         to not exceed max_payload_size.
         """
         # print(f"send({data=})")  # uncomment for debugging
+        self.resync_if_needed()
         data_view = memoryview(data).cast("B")
         total_bytes = num_bytes_to_send = data_view.nbytes
         max_payload_size = self._max_msg_size - HEADER_SIZE
@@ -1163,6 +1213,15 @@ class Instrument:
                 raise MemoryError("scribbled past end of recv_buffer")
 
             return bytes(recv_buffer)
+        except KeyboardInterrupt:
+            # The user abandoned this transfer, but the instrument may still be
+            # sending (or have yet to start sending) the response. Remember to
+            # clear the device before the next message goes out, so the old
+            # response is dropped instead of being read and flushed. This is
+            # deferred (not done here) so that a second Ctrl-C cannot interrupt
+            # the cleanup half-way, and the data stays readable until then.
+            self._needs_resync = True
+            raise
         finally:
             with self._receive_state_lock:
                 self._receiving.clear()
@@ -1231,7 +1290,7 @@ class Instrument:
                     raise HiSLIPInterruptedError(header.message_parameter)
 
             # we're out of sync.  flush this message and continue.
-            receive_flush(self._sync, header.payload_length)
+            self._flush_payload(header.payload_length)
 
         return header.msg_type, header.payload_length
 
@@ -1271,6 +1330,23 @@ class Instrument:
             if self._receiving.is_set():
                 self._sync.cancel()
 
+    def resync_if_needed(self) -> bool:
+        """Clear the device if a previous receive() was interrupted by Ctrl-C.
+
+        Returns True if a device clear was performed. The flag is only reset
+        once the clear completes, so an interrupted or failed attempt is
+        retried by the next call.
+        """
+        if not self._needs_resync:
+            return False
+        # The position in the sync stream is tracked exactly (header bytes
+        # received so far and the remaining payload), so unlike after
+        # terminate() there is no need to drain raw bytes, which could stop in
+        # the middle of a message while the server is still streaming.
+        self._clear_device_and_resync(drain_socket=False)
+        self._needs_resync = False
+        return True
+
     def complete_terminate(self) -> None:
         """Reset HiSLIP protocol state after terminate().
 
@@ -1283,6 +1359,15 @@ class Instrument:
         3. Full HiSLIP AsyncDeviceClear → Interrupted → DeviceClearComplete
         4. Reset message counters
         """
+        self._clear_device_and_resync(drain_socket=True)
+
+    def _clear_device_and_resync(self, drain_socket: bool) -> None:
+        """Device clear that leaves the sync channel at a message boundary.
+
+        With 'drain_socket', bytes already buffered in the socket are thrown
+        away first (they may start mid-message). Without it, the remaining
+        payload and any partial header are consumed from the stream instead.
+        """
         # 1. Drain the cancel pipe
         self._sync.drain_cancel()
 
@@ -1290,57 +1375,104 @@ class Instrument:
         # cancel pipe interfering with the device-clear handshake.
         self._sync._cancel_enabled = False
         try:
-            # 2. Drain any bytes left in the sync socket buffer.
-            #    After terminate() interrupted a read mid-stream, there may be
-            #    partial HiSLIP message data in the buffer.
-            self._sync.setblocking(False)
-            try:
-                while True:
-                    try:
-                        chunk = self._sync.recv(65536)
-                        if not chunk:
+            if drain_socket:
+                # 2. Drain any bytes left in the sync socket buffer.
+                #    After terminate() interrupted a read mid-stream, there may be
+                #    partial HiSLIP message data in the buffer.
+                self._sync.setblocking(False)
+                try:
+                    while True:
+                        try:
+                            chunk = self._sync.recv(65536)
+                            if not chunk:
+                                break
+                        except BlockingIOError:
                             break
-                    except BlockingIOError:
-                        break
-            finally:
-                self._sync.setblocking(True)
-                self._sync.settimeout(self._timeout)
-            self._rx_partial.clear()
-            self._payload_remaining = 0
-            self._msg_type = ""
+                finally:
+                    self._sync.setblocking(True)
+                    self._sync.settimeout(self._timeout)
+                self._rx_partial.clear()
+                self._payload_remaining = 0
+                self._msg_type = ""
+            else:
+                # 2. Finish consuming the message we were part-way through.
+                self._discard_pending_sync_payload()
 
             # 3. Full device clear: AsyncDeviceClear → Interrupted →
             #    DeviceClearComplete → DeviceClearAcknowledge
             self._async_channel.begin_device_clear()
             try:
-                feature = self.async_device_clear()
-                # Read from the sync channel until we get the Interrupted
-                # message. The server sends it after acknowledging the clear.
-                saved_timeout = self._sync.gettimeout()
-                self._sync.settimeout(2.0)
-                try:
-                    while True:
-                        header = self._read_header()
-                        if header.msg_type == "Interrupted":
-                            break
-                        if header.payload_length > 0:
-                            receive_flush(self._sync, header.payload_length)
-                except socket.timeout:
-                    # DeviceClearComplete still resets the protocol if the
-                    # server does not send Interrupted.
-                    pass
-                finally:
-                    self._sync.settimeout(saved_timeout)
-
-                self._feature_bitmap = self.device_clear_complete(feature)
+                self._run_device_clear_handshake()
             finally:
                 self._async_channel.end_device_clear()
+        except KeyboardInterrupt:
+            # Leave the handshake progress in place and make the next outgoing
+            # message resume it.
+            self._needs_resync = True
+            raise
+        except Exception:
+            self._reset_resync_progress()
+            raise
         finally:
             self._sync._cancel_enabled = True
 
         # 4. Reset all protocol state
         self._message_id = 0xFFFF_FF00
         self.last_message_id = None
+
+    def _reset_resync_progress(self) -> None:
+        self._resync_stage = 0
+        self._resync_pending = None
+        self._resync_feature = 0
+        self._resync_ack = None
+
+    def _run_device_clear_handshake(self) -> None:
+        """AsyncDeviceClear ... DeviceClearAcknowledge, resumable by stage."""
+        if self._resync_stage < 2:
+            if self._resync_pending is None:
+                self._resync_pending = self._async_channel.submit(
+                    "AsyncDeviceClear",
+                    0,
+                    0,
+                    expected_response="AsyncDeviceClearAcknowledge",
+                )
+                self._resync_stage = 1
+            response = self._async_channel.wait(
+                self._resync_pending, abandon_on_interrupt=False
+            )
+            self._resync_feature = response.control_code
+            self._resync_pending = None
+            self._resync_stage = 2
+
+        if self._resync_stage < 3:
+            # Read from the sync channel until we get the Interrupted
+            # message. The server sends it after acknowledging the clear.
+            saved_timeout = self._sync.gettimeout()
+            self._sync.settimeout(2.0)
+            try:
+                while True:
+                    header = self._read_header()
+                    if header.msg_type == "Interrupted":
+                        break
+                    self._flush_payload(header.payload_length)
+            except socket.timeout:
+                # DeviceClearComplete still resets the protocol if the
+                # server does not send Interrupted.
+                pass
+            finally:
+                self._sync.settimeout(saved_timeout)
+
+            self._resync_ack = self._receive_device_clear_ack(wait=False)
+            send_msg(self._sync, "DeviceClearComplete", self._resync_feature, 0)
+            self._resync_stage = 3
+
+        final_feature_bitmap = self._resync_ack
+        if final_feature_bitmap is None:
+            final_feature_bitmap = self._receive_device_clear_ack(wait=True)
+        if final_feature_bitmap is None:
+            raise RuntimeError("no DeviceClearAcknowledge received")
+        self._feature_bitmap = final_feature_bitmap
+        self._reset_resync_progress()
 
     def initialize(
         self,
@@ -1515,10 +1647,25 @@ class Instrument:
         return final_feature_bitmap
 
     def _discard_pending_sync_payload(self) -> None:
+        """Read and drop the rest of the current payload.
+
+        _payload_remaining is updated as bytes arrive, so an interruption
+        (e.g. KeyboardInterrupt) part-way leaves it consistent with the stream.
+        """
         if self._payload_remaining > 0:
-            receive_flush(self._sync, self._payload_remaining)
-            self._payload_remaining = 0
+            buffer = memoryview(bytearray(min(1 << 20, self._payload_remaining)))
+            while self._payload_remaining > 0:
+                request_size = min(len(buffer), self._payload_remaining)
+                data_len = self._sync.recv_into(buffer, request_size)
+                if data_len == 0:
+                    raise RuntimeError("Connection was dropped by server.")
+                self._payload_remaining -= data_len
             self._msg_type = ""
+
+    def _flush_payload(self, payload_length: int) -> None:
+        """Discard the payload of a header that was just received."""
+        self._payload_remaining = payload_length
+        self._discard_pending_sync_payload()
 
     def _receive_device_clear_ack(self, wait: bool) -> Optional[int]:
         self._discard_pending_sync_payload()
@@ -1540,11 +1687,11 @@ class Instrument:
                 )
                 raise RuntimeError(f"HiSLIP fatal error {error}: {error_message!r}")
 
-            if response.payload_length > 0:
-                receive_flush(self._sync, response.payload_length)
+            self._flush_payload(response.payload_length)
 
     def trigger(self) -> None:
         """send a Trigger packet on the sync channel"""
+        self.resync_if_needed()
         self._discard_pending_sync_payload()
         send_msg(self._sync, "Trigger", self._rmt, self._message_id)
         self.last_message_id = self._message_id

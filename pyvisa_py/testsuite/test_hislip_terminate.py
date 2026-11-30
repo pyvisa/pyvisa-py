@@ -348,6 +348,54 @@ class TestInstrumentReceive:
         with pytest.raises(HiSLIPInterruptedError):
             self.instrument.receive(4096)
 
+    def test_keyboard_interrupt_in_receive_requests_resync(self):
+        def interrupted(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        self.client.recv_into = interrupted
+        assert self.instrument._needs_resync is False
+
+        with pytest.raises(KeyboardInterrupt):
+            self.instrument.receive(4096)
+
+        assert self.instrument._needs_resync is True
+        assert not self.instrument._receiving.is_set()
+
+    def test_timeout_in_receive_does_not_request_resync(self):
+        self.client.settimeout(0.05)
+
+        with pytest.raises(socket.timeout):
+            self.instrument.receive(4096)
+
+        assert self.instrument._needs_resync is False
+
+    def test_resync_if_needed_is_noop_without_flag(self):
+        self.instrument.complete_terminate = MagicMock()
+
+        assert self.instrument.resync_if_needed() is False
+        self.instrument.complete_terminate.assert_not_called()
+
+    def test_resync_if_needed_clears_device_and_flag(self):
+        self.instrument._clear_device_and_resync = MagicMock()
+        self.instrument._needs_resync = True
+
+        assert self.instrument.resync_if_needed() is True
+        self.instrument._clear_device_and_resync.assert_called_once_with(
+            drain_socket=False
+        )
+        assert self.instrument._needs_resync is False
+
+    def test_resync_flag_survives_a_failed_clear(self):
+        self.instrument._clear_device_and_resync = MagicMock(
+            side_effect=KeyboardInterrupt
+        )
+        self.instrument._needs_resync = True
+
+        with pytest.raises(KeyboardInterrupt):
+            self.instrument.resync_if_needed()
+
+        assert self.instrument._needs_resync is True
+
     def test_termchar_preserves_dataend_remainder(self):
         self._send_packet("DataEnd", b"abc\nrest")
 
@@ -977,16 +1025,10 @@ class TestInstrumentTerminate:
         inst._receive_state_lock = threading.Lock()
         inst._async_channel = MagicMock()
 
-        # Mock the async channel methods that complete_terminate calls
-        inst.async_device_clear = MagicMock(return_value=0)
-        inst.device_clear_complete = MagicMock(return_value=0)
-
-        # Mock RxHeader to return an Interrupted message
-        mock_header = MagicMock()
-        mock_header.msg_type = "Interrupted"
-        mock_header.payload_length = 0
-        with patch("pyvisa_py.protocols.hislip.RxHeader", return_value=mock_header):
-            inst.complete_terminate()
+        # The device-clear handshake itself is covered separately.
+        inst._run_device_clear_handshake = MagicMock()
+        inst.complete_terminate()
+        inst._run_device_clear_handshake.assert_called_once_with()
 
         # Verify state was reset
         assert inst._message_id == 0xFFFF_FF00
@@ -999,9 +1041,6 @@ class TestInstrumentTerminate:
 
         # Verify cancel pipe was drained
         mock_sync.drain_cancel.assert_called_once()
-        # Verify device clear was performed
-        inst.async_device_clear.assert_called_once()
-        inst.device_clear_complete.assert_called_once()
 
     def test_terminate_after_receive_completes_does_not_cancel_next_read(self):
         """A terminate racing with read completion must not leave a stale cancel."""
