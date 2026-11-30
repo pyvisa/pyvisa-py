@@ -89,6 +89,10 @@ ERRORMESSAGE: Dict[int, str] = {
 }
 ERRORCODE: Dict[str, int] = {value: key for (key, value) in ERRORMESSAGE.items()}
 
+# VPP-4.3 RULE 3.6.17: access keys are shorter than 256 characters. HiSLIP
+# itself does not state a limit for the lock string; the VISA one is applied.
+MAX_LOCK_STRING_LENGTH = 255
+
 LOCKCONTROLCODE: Dict[str, int] = {
     "release": 0,
     "request": 1,
@@ -1232,10 +1236,12 @@ class Instrument:
         assert len(response.payload) == 8
         return struct.unpack("!Q", response.payload)[0]
 
-    def async_lock_info(self) -> int:
+    def async_lock_status(self) -> Tuple[int, int]:
         """
         perform an AsyncLockInfo transaction.
-        returns the exclusive_lock from the AsyncLockInfoResponse packet.
+        returns (exclusive_lock, clients_holding_locks) from the
+        AsyncLockInfoResponse packet: whether an exclusive lock is granted
+        (0 or 1) and how many clients hold a lock (exclusive or shared).
         """
         # async_lock_info transaction:
         #     C->S: AsyncLockInfo
@@ -1246,9 +1252,14 @@ class Instrument:
             0,
             expected_response="AsyncLockInfoResponse",
         )
-        # TODO if you want to support shared locks, you may need to
-        # interpret `clients_holding_locks `
-        return response.control_code
+        return response.control_code, response.message_parameter
+
+    def async_lock_info(self) -> int:
+        """
+        perform an AsyncLockInfo transaction.
+        returns the exclusive_lock from the AsyncLockInfoResponse packet.
+        """
+        return self.async_lock_status()[0]
 
     def async_lock_request(self, timeout_ms: int, lock_string: str = "") -> str:
         """

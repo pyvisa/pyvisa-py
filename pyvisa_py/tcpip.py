@@ -15,6 +15,7 @@ import select
 import socket
 import threading
 import time
+import uuid
 import warnings
 from typing import Any, Dict, Final, List, Optional, Tuple, Type
 
@@ -255,8 +256,8 @@ class TCPIPInstrHiSLIP(Session):
 
         # and now handle the lock
         if self.access_mode & constants.AccessModes.exclusive_lock:
-            # It wouldn't be too hard to implement shared locking, since
-            # the interface likely supports it, but for now we only handle exclusive locks.
+            # Opening with a shared lock (which has to hand the key back to the
+            # caller) is not supported; viLock() does support shared locks.
 
             # about the timeout: Found nothing in the spec that says how to handle this.
             # Do what is done by VXI-11
@@ -530,8 +531,23 @@ class TCPIPInstrHiSLIP(Session):
             Return value of the library call.
 
         """
-        # For now, we only handle exclusive locks.
-        # It could be possible to handle shared locks in the future
+        if lock_type == constants.Lock.shared:
+            # A HiSLIP shared lock is identified by its lock string, which
+            # plays the role of the VISA access key. An empty lock string
+            # means an exclusive lock, so a shared lock always needs a key;
+            # like VISA, generate one when the caller did not request any.
+            key = requested_key or uuid.uuid4().hex
+            # VPP-4.3 RULE 3.6.17: a key of 256 characters or more is refused
+            # with VI_ERROR_INV_ACCESS_KEY. HiSLIP 6.5 says the lock string is
+            # ASCII, so other keys cannot be sent either.
+            if not key.isascii() or len(key) > hislip.MAX_LOCK_STRING_LENGTH:
+                return "", StatusCode.error_invalid_access_key
+            rv = self.interface.async_lock_request(timeout, key)
+            status = self.LOCKRESPONSE_TO_STATUSCODE.get(
+                rv, StatusCode.error_nonsupported_operation
+            )
+            return (key if status == StatusCode.success else ""), status
+
         if lock_type != constants.Lock.exclusive:
             return "", StatusCode.error_nonsupported_operation
 
@@ -620,17 +636,19 @@ class TCPIPInstrHiSLIP(Session):
         # IF a session uses HiSLIP, THEN a VISA implementation SHALL return the HiSLIP remote lock state
         # for VI_ATTR_RSRC_LOCK_STATE.
         if attribute == constants.VI_ATTR_RSRC_LOCK_STATE:
-            exclusive_lock = self.interface.async_lock_info()
+            exclusive_lock, clients_holding_locks = self.interface.async_lock_status()
             # exclusive_lock: 0: No exclusive lock granted
             #                 1: Exclusive lock granted
-            # we do not do shared locks (yet)
+            # clients_holding_locks: number of clients holding a lock; with no
+            # exclusive lock granted these hold shared locks. This is the
+            # server-wide state, not necessarily this session's.
             if exclusive_lock not in (0, 1):
                 raise ValueError(f"Unexpected exclusive_lock value: {exclusive_lock}")
-            else:
-                if exclusive_lock == 0:
-                    return constants.VI_NO_LOCK, StatusCode.success
-                else:
-                    return constants.VI_EXCLUSIVE_LOCK, StatusCode.success
+            if exclusive_lock == 1:
+                return constants.VI_EXCLUSIVE_LOCK, StatusCode.success
+            if clients_holding_locks > 0:
+                return constants.VI_SHARED_LOCK, StatusCode.success
+            return constants.VI_NO_LOCK, StatusCode.success
         raise UnknownAttribute(attribute)
 
     def _set_attribute(
