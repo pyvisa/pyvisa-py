@@ -130,7 +130,7 @@ Not or partially supported features
 
 The following features are not or not fully supported:
 
-* Shared locks and nested locks are not supported.
+* Nested locks are not supported, and shared locks are only supported for HiSLIP (not for VXI-11).
 * Asynchronous read/write operations are not supported.
 * Direct file I/O operations are not supported, but pyVISA provides alternative methods for reading and writing data.
 * Secured/Encrypted (SSL/TLS) and Authenticated connections are not supported.
@@ -533,8 +533,9 @@ Proposition for future change: together with ``VI_ATTR_WR_BUF_SIZE`` and impleme
 | **Access:** RO
 | **Coverage:** Full
 
-However, locking itself is partially implemented: the only locking that is supported is exclusive locking, on HiSLIP and VXI-11. 
-Other resources do not support locking. Lock sharing or lock nesting is not supported.
+However, locking itself is partially implemented: exclusive locking is supported on HiSLIP and VXI-11, and shared locking
+on HiSLIP only. Other resources do not support locking. Lock nesting is not supported.
+For HiSLIP, the lock state is the one reported by the server, so it can show a shared lock held by another session.
 
 ``VI_ATTR_RSRC_MANF_ID``
 ^^^^^^^^^^^^^^^^^^^^^^^^
