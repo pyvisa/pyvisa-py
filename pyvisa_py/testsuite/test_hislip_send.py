@@ -7,6 +7,7 @@ from pyvisa_py.protocols.hislip import HEADER_SIZE, Instrument
 
 def make_instrument():
     instrument = Instrument.__new__(Instrument)
+    instrument._rx_partial = bytearray()
     instrument._max_msg_size = HEADER_SIZE + 4
     instrument._send_data_packet = MagicMock()
     instrument._send_data_end_packet = MagicMock()
@@ -29,3 +30,22 @@ def test_send_without_end_uses_data_packets_only():
 
     assert instrument._send_data_packet.call_count == 2
     instrument._send_data_end_packet.assert_not_called()
+
+
+def test_send_empty_with_end_sends_empty_dataend():
+    instrument = make_instrument()
+
+    assert instrument.send(b"", send_end=True) == 0
+
+    instrument._send_data_packet.assert_not_called()
+    instrument._send_data_end_packet.assert_called_once()
+
+
+def test_send_rejects_unusable_max_msg_size():
+    import pytest
+
+    instrument = make_instrument()
+    instrument._max_msg_size = HEADER_SIZE
+
+    with pytest.raises(RuntimeError):
+        instrument.send(b"abc")

@@ -4,6 +4,7 @@ Python implementation of HiSLIP protocol.  Based on the HiSLIP spec:
 http://www.ivifoundation.org/downloads/Class%20Specifications/IVI-6.1_HiSLIP-1.1-2024-02-24.pdf
 """
 
+import math
 import queue
 import select
 import socket
@@ -12,7 +13,7 @@ import threading
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
-from typing import Callable, Deque, Dict, Optional, Tuple
+from typing import Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 from pyvisa_py.common import LOGGER, BytesBuffer, MutableBytesBuffer, connect_timeout
 
@@ -122,6 +123,17 @@ HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
 
 DEFAULT_MAX_MSG_SIZE = 1 << 20  # from VISA spec
 
+# Async-channel payloads are small (lock strings, error text, an 8 byte size);
+# anything larger indicates a broken or hostile peer.
+MAX_ASYNC_PAYLOAD = 1 << 20
+
+# Error and diagnostic payloads are short text; keep at most this many bytes.
+MAX_ERROR_PAYLOAD = 4096
+
+# Upper bound on how much of a Data payload is peeked/zero-filled per
+# iteration of receive() when a termination character is enabled.
+TERMCHAR_PEEK_SIZE = 1 << 16
+
 
 class HiSLIPInterruptedError(Exception):
     """Raised when a pending I/O operation is cancelled via terminate().
@@ -132,6 +144,30 @@ class HiSLIPInterruptedError(Exception):
     def __init__(self, message_id: int = 0):
         self.message_id = message_id
         super().__init__(f"HiSLIP I/O terminated (message_id={message_id:#x})")
+
+
+_MAX_POLL_MS = (1 << 31) - 1
+
+
+def wait_readable(
+    socks: Sequence[socket.socket], timeout: Optional[float]
+) -> List[socket.socket]:
+    """Return the sockets in 'socks' that are readable within 'timeout' seconds.
+
+    Uses poll() where available, since select() cannot handle file descriptors
+    >= FD_SETSIZE (typically 1024).
+    """
+    if not hasattr(select, "poll"):
+        return select.select(list(socks), [], [], timeout)[0]
+    poller = select.poll()
+    for sock in socks:
+        poller.register(sock.fileno(), select.POLLIN)
+    # poll() takes a C int of milliseconds, which VI_TMO_INFINITE (0xFFFFFFFF ms)
+    # overflows, so clamp to the largest value it accepts (~24.8 days).
+    ms = None if timeout is None else min(math.ceil(timeout * 1000), _MAX_POLL_MS)
+    events = poller.poll(ms)
+    ready = {fd for fd, _ in events}
+    return [sock for sock in socks if sock.fileno() in ready]
 
 
 class CancellableSocket(socket.socket):
@@ -169,7 +205,7 @@ class CancellableSocket(socket.socket):
         if not self._cancel_enabled:
             return super().recv_into(buffer, nbytes, flags)
         timeout = self.gettimeout()
-        readable, _, _ = select.select([self, self._cancel_r], [], [], timeout)
+        readable = wait_readable([self, self._cancel_r], timeout)
         if not readable:
             raise socket.timeout("timed out")
         if self._cancel_r in readable:
@@ -203,9 +239,7 @@ class CancellableSocket(socket.socket):
 
 def receive_flush(sock: socket.socket, recv_len: int) -> None:
     """
-    receive exactly 'recv_len' bytes from 'sock'.
-    no explicit timeout is specified, since it is assumed
-    that a call to select indicated that data is available.
+    receive exactly 'recv_len' bytes from 'sock', honouring the socket's timeout.
     received data is thrown away and nothing is returned
     """
     # limit the size of the recv_buffer to something moderate
@@ -221,11 +255,22 @@ def receive_flush(sock: socket.socket, recv_len: int) -> None:
         bytes_recvd += data_len
 
 
+def receive_bounded(
+    sock: socket.socket, payload_length: int, limit: int = MAX_ERROR_PAYLOAD
+) -> bytes:
+    """Receive a payload of 'payload_length' bytes, keeping at most 'limit'.
+
+    The whole payload is consumed from the socket, but only the first 'limit'
+    bytes are buffered, so a bogus length from the peer cannot exhaust memory.
+    """
+    kept = bytes(receive_exact(sock, min(payload_length, limit)))
+    receive_flush(sock, payload_length - len(kept))
+    return kept
+
+
 def receive_exact(sock: socket.socket, recv_len: int) -> bytearray:
     """
-    receive exactly 'recv_len' bytes from 'sock'.
-    no explicit timeout is specified, since it is assumed
-    that a call to select indicated that data is available.
+    receive exactly 'recv_len' bytes from 'sock', honouring the socket's timeout.
     returns a bytearray containing the received data.
     """
     recv_buffer = bytearray(recv_len)
@@ -235,9 +280,8 @@ def receive_exact(sock: socket.socket, recv_len: int) -> bytearray:
 
 def receive_exact_into(sock: socket.socket, recv_buffer: MutableBytesBuffer) -> None:
     """
-    receive data from 'sock' to exactly fill 'recv_buffer'.
-    no explicit timeout is specified, since it is assumed
-    that a call to select indicated that data is available.
+    receive data from 'sock' to exactly fill 'recv_buffer', honouring the
+    socket's timeout.
     """
     view = memoryview(recv_buffer)
     recv_len = len(recv_buffer)
@@ -253,6 +297,24 @@ def receive_exact_into(sock: socket.socket, recv_buffer: MutableBytesBuffer) -> 
 
     if bytes_recvd > recv_len:
         raise MemoryError("socket.recv_into scribbled past end of recv_buffer")
+
+
+def receive_header_bytes(sock: socket.socket, partial: bytearray) -> bytes:
+    """Receive a full HiSLIP header, preserving progress across failures.
+
+    Bytes already read are accumulated in 'partial', so that if a timeout (or
+    cancellation) interrupts the read part-way through, a later call resumes
+    where this one stopped instead of losing sync with the stream.
+    """
+    tmp = bytearray(HEADER_SIZE)
+    while len(partial) < HEADER_SIZE:
+        data_len = sock.recv_into(tmp, HEADER_SIZE - len(partial))
+        if data_len == 0:
+            raise RuntimeError("Connection was dropped by server.")
+        partial.extend(tmp[:data_len])
+    header = bytes(partial)
+    partial.clear()
+    return header
 
 
 def send_msg(
@@ -288,9 +350,17 @@ class RxHeader:
         self,
         sock: socket.socket,
         expected_message_type: Optional[str] = None,
+        partial: Optional[bytearray] = None,
     ) -> None:
-        """receive and decode the HiSLIP message header"""
-        self.header = receive_exact(sock, HEADER_SIZE)
+        """receive and decode the HiSLIP message header
+
+        If 'partial' is given, header bytes already received are kept in it
+        when the read is interrupted, and reading resumes from there.
+        """
+        if partial is None:
+            self.header: bytes = bytes(receive_exact(sock, HEADER_SIZE))
+        else:
+            self.header = receive_header_bytes(sock, partial)
         # rxdecode(self.header)  # uncomment for debugging
         (
             prologue,
@@ -315,25 +385,45 @@ class RxHeader:
         if expected_message_type is not None and self.msg_type != expected_message_type:
             # XXX we should send an 'Error: Unidentified Error' to the server
             # and discard this packet plus any payload
-            payload = (
-                (": " + str(receive_exact(sock, self.payload_length)))
-                if self.payload_length > 0
-                else ""
-            )
+            payload = ""
+            if self.payload_length > 0:
+                # Read a bounded snippet for the message; discard the rest
+                # without buffering it.
+                snippet = receive_bounded(sock, self.payload_length, 256)
+                payload = ": " + snippet.decode("ascii", errors="replace")
             raise RuntimeError(
                 "expected message type '%s', received '%s%s'"
                 % (expected_message_type, self.msg_type, payload)
             )
 
         if self.msg_type == "DataEnd" or self.msg_type == "Data":
-            assert self.control_code == 0
+            self._check_fields(control_code=0)
             self.message_id = self.message_parameter
+
+    def _check_fields(
+        self,
+        control_code: Optional[int] = None,
+        message_parameter: Optional[int] = None,
+        payload_length: Optional[int] = None,
+    ) -> None:
+        """Raise RuntimeError if a header field differs from what the spec fixes."""
+        for name, expected in (
+            ("control_code", control_code),
+            ("message_parameter", message_parameter),
+            ("payload_length", payload_length),
+        ):
+            actual = getattr(self, name)
+            if expected is not None and actual != expected:
+                raise RuntimeError(
+                    f"invalid {self.msg_type} message: {name} is {actual}, "
+                    f"expected {expected}"
+                )
 
 
 class InitializeResponse(RxHeader):
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "InitializeResponse")
-        assert self.payload_length == 0
+        self._check_fields(payload_length=0)
         self.overlap = bool(self.control_code)
         self.version, self.session_id = struct.unpack("!4xHH8x", self.header)
 
@@ -341,8 +431,7 @@ class InitializeResponse(RxHeader):
 class AsyncInitializeResponse(RxHeader):
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "AsyncInitializeResponse")
-        assert self.control_code == 0
-        assert self.payload_length == 0
+        self._check_fields(control_code=0, payload_length=0)
         # Read the Message Parameter, it starts 4 bytes into the header and is 4 bytes long.
         # Followed by 8 bytes of padding, since payload_length == 0
         message_param = struct.unpack("!4x2s2s8x", self.header)
@@ -356,9 +445,7 @@ class AsyncInitializeResponse(RxHeader):
 class AsyncMaxMsgSizeResponse(RxHeader):
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "AsyncMaxMsgSizeResponse")
-        assert self.control_code == 0
-        assert self.message_parameter == 0
-        assert self.payload_length == 8
+        self._check_fields(control_code=0, message_parameter=0, payload_length=8)
         payload = receive_exact(sock, self.payload_length)
         self.max_msg_size = struct.unpack("!Q", payload)[0]
 
@@ -367,16 +454,14 @@ class AsyncDeviceClearAcknowledge(RxHeader):
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "AsyncDeviceClearAcknowledge")
         self.feature_bitmap = self.control_code
-        assert self.message_parameter == 0
-        assert self.payload_length == 0
+        self._check_fields(message_parameter=0, payload_length=0)
 
 
 class AsyncInterrupted(RxHeader):
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "AsyncInterrupted")
-        assert self.control_code == 0
+        self._check_fields(control_code=0, payload_length=0)
         self.message_id = self.message_parameter
-        assert self.payload_length == 0
 
 
 class AsyncLockInfoResponse(RxHeader):
@@ -384,39 +469,36 @@ class AsyncLockInfoResponse(RxHeader):
         super().__init__(sock, "AsyncLockInfoResponse")
         self.exclusive_lock = self.control_code  # 0: no lock, 1: lock granted
         self.clients_holding_locks = self.message_parameter
-        assert self.payload_length == 0
+        self._check_fields(payload_length=0)
 
 
 class AsyncLockResponse(RxHeader):
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "AsyncLockResponse")
-        self.lock_response = LOCKRESPONSE[self.control_code]
-        assert self.message_parameter == 0
-        assert self.payload_length == 0
+        self.lock_response = LOCKRESPONSE.get(
+            self.control_code, f"unknown ({self.control_code})"
+        )
+        self._check_fields(message_parameter=0, payload_length=0)
 
 
 class AsyncRemoteLocalResponse(RxHeader):
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "AsyncRemoteLocalResponse")
-        assert self.control_code == 0
-        assert self.message_parameter == 0
-        assert self.payload_length == 0
+        self._check_fields(control_code=0, message_parameter=0, payload_length=0)
 
 
 class AsyncServiceRequest(RxHeader):
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "AsyncServiceRequest")
         self.server_status = self.control_code
-        assert self.message_parameter == 0
-        assert self.payload_length == 0
+        self._check_fields(message_parameter=0, payload_length=0)
 
 
 class AsyncStatusResponse(RxHeader):
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "AsyncStatusResponse")
         self.server_status = self.control_code
-        assert self.message_parameter == 0
-        assert self.payload_length == 0
+        self._check_fields(message_parameter=0, payload_length=0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -462,9 +544,7 @@ class AsyncChannel:
             )
             self._event_thread.start()
         self._thread = threading.Thread(target=self._run, daemon=True)
-        # And start the thread
-        if not self._thread.is_alive():
-            self._thread.start()
+        self._thread.start()
 
     def close(self) -> None:
         self._stop.set()
@@ -522,7 +602,9 @@ class AsyncChannel:
             with self._send_lock:
                 with self._state_lock:
                     if self._failure is not None:
-                        raise self._failure
+                        raise RuntimeError(
+                            f"async channel failed: {self._failure}"
+                        ) from self._failure
                     if self._stop.is_set():
                         raise RuntimeError("async channel closed")
                     self._pending_requests[expected_response].append(pending)
@@ -571,7 +653,7 @@ class AsyncChannel:
         while len(data) < size:
             if self._stop.is_set():
                 raise OSError("async channel stopped")
-            readable, _, _ = select.select([self._sock], [], [], 0.5)
+            readable = wait_readable([self._sock], 0.5)
             if not readable:
                 continue
             chunk = self._sock.recv(size - len(data))
@@ -592,6 +674,10 @@ class AsyncChannel:
         if msg_type not in MESSAGETYPE_STR:
             raise RuntimeError("unrecognized async message type: %d" % msg_type)
 
+        if payload_length > MAX_ASYNC_PAYLOAD:
+            raise RuntimeError(
+                f"async message payload too large: {payload_length} bytes"
+            )
         payload = self._read_exact(payload_length) if payload_length else b""
         return AsyncMessage(
             msg_type=MESSAGETYPE_STR[msg_type],
@@ -654,12 +740,20 @@ class AsyncChannel:
         with self._state_lock:
             if terminal and self._failure is None:
                 self._failure = error_factory()
-            for requests in self._pending_requests.values():
+            for msg_type, requests in list(self._pending_requests.items()):
+                kept: Deque[_PendingRequest] = deque()
                 for pending in requests:
                     if not pending.abandoned:
                         pending.error = error_factory()
                         pending.done = True
-            self._pending_requests.clear()
+                    elif not terminal:
+                        # A late reply to a timed-out request must still be
+                        # matched to it, not to a later request.
+                        kept.append(pending)
+                if kept:
+                    self._pending_requests[msg_type] = kept
+                else:
+                    del self._pending_requests[msg_type]
             self._state_lock.notify_all()
 
     def _run(self) -> None:
@@ -728,32 +822,34 @@ class DeviceClearAcknowledge(RxHeader):
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "DeviceClearAcknowledge")
         self.feature_bitmap = self.control_code
-        assert self.message_parameter == 0
-        assert self.payload_length == 0
+        self._check_fields(message_parameter=0, payload_length=0)
 
 
 class Interrupted(RxHeader):
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "Interrupted")
-        assert self.control_code == 0
+        self._check_fields(control_code=0, payload_length=0)
         self.message_id = self.message_parameter
-        assert self.payload_length == 0
 
 
 class Error(RxHeader):
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "Error")
-        self.error_code = ERRORMESSAGE[self.control_code]
-        assert self.message_parameter == 0
-        self.error_message = receive_exact(sock, self.payload_length)
+        self.error_code = ERRORMESSAGE.get(
+            self.control_code, f"device-defined error {self.control_code}"
+        )
+        self._check_fields(message_parameter=0)
+        self.error_message = receive_bounded(sock, self.payload_length)
 
 
 class FatalError(RxHeader):
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "FatalError")
-        self.error_code = FATALERRORMESSAGE[self.control_code]
-        assert self.message_parameter == 0
-        self.error_message = receive_exact(sock, self.payload_length)
+        self.error_code = FATALERRORMESSAGE.get(
+            self.control_code, f"device-defined error {self.control_code}"
+        )
+        self._check_fields(message_parameter=0)
+        self.error_message = receive_bounded(sock, self.payload_length)
 
 
 class Instrument:
@@ -783,55 +879,73 @@ class Instrument:
         # does for the other TCP transports.
         connecting = connect_timeout(open_timeout)
 
+        # Header bytes received so far on the sync channel, kept so that a
+        # timeout in the middle of a header does not desynchronize the stream.
+        self._rx_partial = bytearray()
+
         # open the synchronous socket and send an initialize packet
-        raw_sync = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        raw_sync.settimeout(connecting)
-        raw_sync.connect((ip_addr, port))
-        raw_sync.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        raw_sync: Optional[socket.socket] = None
+        raw_async: Optional[socket.socket] = None
+        channel: Optional[AsyncChannel] = None
+        try:
+            # create_connection resolves the host and so supports IPv6 too.
+            raw_sync = socket.create_connection((ip_addr, port), timeout=connecting)
+            raw_sync.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
-        # Wrap with CancellableSocket for viTerminate() support.
-        # The wrapper interposes select() on recv_into() so that a cancel()
-        # call from another thread can unblock a pending read.
-        self._sync: CancellableSocket = CancellableSocket(raw_sync)
+            # Wrap with CancellableSocket for viTerminate() support.
+            # The wrapper interposes select() on recv_into() so that a cancel()
+            # call from another thread can unblock a pending read.
+            self._sync: CancellableSocket = CancellableSocket(raw_sync)
 
-        init = self.initialize(sub_address=sub_address.encode("ascii"))
-        if init.overlap != 0:
-            print("**** prefer overlap = %d" % init.overlap)
-        # We set the user timeout once we managed to initialize the connection.
-        self._sync.settimeout(timeout)
+            init = self.initialize(sub_address=sub_address.encode("ascii"))
+            if init.overlap != 0:
+                LOGGER.debug("HiSLIP server prefers overlap = %d", init.overlap)
+            # We set the user timeout once we managed to initialize the connection.
+            self._sync.settimeout(timeout)
 
-        # open the asynchronous socket and send an initialize packet
-        self._async = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._async.settimeout(connecting)
-        self._async.connect((ip_addr, port))
-        self._async.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self._async_init = self.async_initialize(session_id=init.session_id)
-        # We set the user timeout once we managed to initialize the connection.
-        self._async.settimeout(timeout)
+            # open the asynchronous socket and send an initialize packet
+            raw_async = socket.create_connection((ip_addr, port), timeout=connecting)
+            self._async = raw_async
+            raw_async.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self._async_init = self.async_initialize(session_id=init.session_id)
+            # We set the user timeout once we managed to initialize the connection.
+            raw_async.settimeout(timeout)
 
-        self._async_channel = AsyncChannel(
-            self._async,
-            event_callback=event_callback,
-            interrupt_callback=interrupt_callback,
-        )
-        # The thread is started in the AsyncChannel constructor,
-        # so we don't need to start it here.
+            channel = AsyncChannel(
+                raw_async,
+                event_callback=event_callback,
+                interrupt_callback=interrupt_callback,
+            )
+            self._async_channel = channel
+            # The thread is started in the AsyncChannel constructor,
+            # so we don't need to start it here.
 
-        # initialize variables
-        self.max_msg_size = DEFAULT_MAX_MSG_SIZE
-        self.keepalive = False
-        self.timeout = timeout
-        self._rmt = 0
-        self._message_id = 0xFFFF_FF00
-        self._last_message_id: Optional[int] = None
-        self._feature_bitmap = 0
-        self._msg_type: str = ""
-        self._payload_remaining: int = 0
-        self._last_read_rmt = False
-        self._last_read_termchar = False
-        self._receiving = threading.Event()
-        self._receive_state_lock = threading.Lock()
-        self._status_query_lock = threading.Lock()
+            # initialize variables
+            self.max_msg_size = DEFAULT_MAX_MSG_SIZE
+            self.keepalive = False
+            self.timeout = timeout
+            self._rmt = 0
+            self._message_id = 0xFFFF_FF00
+            self._last_message_id: Optional[int] = None
+            self._feature_bitmap = 0
+            self._msg_type: str = ""
+            self._payload_remaining: int = 0
+            self._last_read_rmt = False
+            self._last_read_termchar = False
+            self._receiving = threading.Event()
+            self._receive_state_lock = threading.Lock()
+            self._status_query_lock = threading.Lock()
+        except BaseException:
+            # Do not leak sockets (or the reader thread) if opening fails.
+            if channel is not None:
+                channel.close()
+            for sock in (raw_async, getattr(self, "_sync", None), raw_sync):
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+            raise
 
     # ================ #
     # MEMBER FUNCTIONS #
@@ -922,9 +1036,18 @@ class Instrument:
         to not exceed max_payload_size.
         """
         # print(f"send({data=})")  # uncomment for debugging
-        data_view = memoryview(data)
-        num_bytes_to_send = len(data)
+        data_view = memoryview(data).cast("B")
+        total_bytes = num_bytes_to_send = data_view.nbytes
         max_payload_size = self._max_msg_size - HEADER_SIZE
+        if max_payload_size <= 0:
+            raise RuntimeError(
+                f"unusable HiSLIP maximum message size {self._max_msg_size}"
+            )
+
+        # An empty message is still a message: it carries the END indication.
+        if num_bytes_to_send == 0 and send_end:
+            self._send_data_end_packet(data_view)
+            return 0
 
         # send the data in chunks of max_payload_size bytes at a time
         while num_bytes_to_send > 0:
@@ -942,7 +1065,7 @@ class Instrument:
             data_view = data_view[bytes_sent:]
             num_bytes_to_send -= bytes_sent
 
-        return len(data)
+        return total_bytes
 
     def receive(
         self,
@@ -963,6 +1086,9 @@ class Instrument:
         # avoiding unnecessary copies.
         #
         with self._receive_state_lock:
+            # Discard a stale cancellation left by a terminate() that raced
+            # with the end of a previous receive().
+            self._sync.drain_cancel()
             self._receiving.set()
         try:
             # This is the result of this VISA read call. The call may span
@@ -990,13 +1116,17 @@ class Instrument:
                 # Grow the receive buffer if needed
                 start = len(recv_buffer)
                 request_size = min(self._payload_remaining, max_len - start)
+                if term_byte is not None:
+                    request_size = min(request_size, TERMCHAR_PEEK_SIZE)
                 recv_buffer.extend(b"\x00" * request_size)
 
-                if term_byte is None:
+                if request_size == 0:
+                    # Empty payload (e.g. a bare DataEnd): nothing to read.
+                    received = 0
+                elif term_byte is None:
                     # No termination character, just receive the exact number of bytes requested.
-                    receive_exact_into(
-                        self._sync,
-                        memoryview(recv_buffer)[start : start + request_size],
+                    self._receive_payload_into(
+                        memoryview(recv_buffer)[start : start + request_size]
                     )
                     received = request_size
                 else:
@@ -1010,14 +1140,11 @@ class Instrument:
                         raise RuntimeError("Connection was dropped by server.")
                     term_index = recv_buffer.find(term_byte, start, start + peeked)
                     received = term_index - start + 1 if term_index >= 0 else peeked
-                    receive_exact_into(
-                        self._sync, memoryview(recv_buffer)[start : start + received]
+                    self._receive_payload_into(
+                        memoryview(recv_buffer)[start : start + received]
                     )
                     del recv_buffer[start + received :]
                     self._last_read_termchar = term_index >= 0
-
-                # Update the remaining payload length after receiving data.
-                self._payload_remaining -= received
 
                 reached_end = (
                     self._payload_remaining == 0 and self._msg_type == "DataEnd"
@@ -1040,13 +1167,30 @@ class Instrument:
             with self._receive_state_lock:
                 self._receiving.clear()
 
+    def _receive_payload_into(self, view: memoryview) -> None:
+        """Fill 'view' from the current payload, tracking what remains.
+
+        _payload_remaining is updated as bytes arrive, so that a timeout or
+        cancellation part-way through leaves it consistent with the stream.
+        """
+        while len(view) > 0:
+            data_len = self._sync.recv_into(view, len(view))
+            if data_len == 0:
+                raise RuntimeError("Connection was dropped by server.")
+            self._payload_remaining -= data_len
+            view = view[data_len:]
+
+    def _read_header(self) -> RxHeader:
+        """Receive a header on the sync channel, resuming a partial read."""
+        return RxHeader(self._sync, partial=self._rx_partial)
+
     def _next_data_header(self) -> Tuple[str, int]:
         """
         receive the next data header (either Data or DataEnd), check the
         message_id, and return the msg_type and payload_length.
         """
         while True:
-            header = RxHeader(self._sync)
+            header = self._read_header()
 
             if header.msg_type in ("Data", "DataEnd"):
                 # When receiving Data messages if the MessageID is not 0xffff ffff,
@@ -1144,6 +1288,7 @@ class Instrument:
             finally:
                 self._sync.setblocking(True)
                 self._sync.settimeout(self._timeout)
+            self._rx_partial.clear()
             self._payload_remaining = 0
             self._msg_type = ""
 
@@ -1158,7 +1303,7 @@ class Instrument:
                 self._sync.settimeout(2.0)
                 try:
                     while True:
-                        header = RxHeader(self._sync)
+                        header = self._read_header()
                         if header.msg_type == "Interrupted":
                             break
                         if header.payload_length > 0:
@@ -1229,7 +1374,10 @@ class Instrument:
             payload,
             expected_response="AsyncMaxMsgSizeResponse",
         )
-        assert len(response.payload) == 8
+        if len(response.payload) != 8:
+            raise RuntimeError(
+                f"invalid AsyncMaxMsgSizeResponse payload length {len(response.payload)}"
+            )
         return struct.unpack("!Q", response.payload)[0]
 
     def async_lock_info(self) -> int:
@@ -1266,7 +1414,9 @@ class Instrument:
             lock_string.encode(),
             expected_response="AsyncLockResponse",
         )
-        return LOCKRESPONSE[response.control_code]
+        return LOCKRESPONSE.get(
+            response.control_code, f"unknown ({response.control_code})"
+        )
 
     def async_lock_release(self) -> str:
         """
@@ -1283,7 +1433,9 @@ class Instrument:
             self._message_id_for_async_request(),
             expected_response="AsyncLockResponse",
         )
-        return LOCKRESPONSE[response.control_code]
+        return LOCKRESPONSE.get(
+            response.control_code, f"unknown ({response.control_code})"
+        )
 
     def async_remote_local_control(self, remotelocalcontrol: str) -> None:
         """
@@ -1341,7 +1493,8 @@ class Instrument:
         if final_feature_bitmap is not None:
             return final_feature_bitmap
         final_feature_bitmap = self._receive_device_clear_ack(wait=True)
-        assert final_feature_bitmap is not None
+        if final_feature_bitmap is None:
+            raise RuntimeError("no DeviceClearAcknowledge received")
         return final_feature_bitmap
 
     def _discard_pending_sync_payload(self) -> None:
@@ -1353,17 +1506,17 @@ class Instrument:
     def _receive_device_clear_ack(self, wait: bool) -> Optional[int]:
         self._discard_pending_sync_payload()
         while True:
-            if not wait and not select.select([self._sync], [], [], 0)[0]:
+            if not wait and not wait_readable([self._sync], 0):
                 return None
 
-            response = RxHeader(self._sync)
+            response = self._read_header()
             if response.msg_type == "DeviceClearAcknowledge":
                 if response.message_parameter != 0 or response.payload_length != 0:
                     raise RuntimeError("invalid DeviceClearAcknowledge message")
                 return response.control_code
 
             if response.msg_type == "FatalError":
-                error_message = receive_exact(self._sync, response.payload_length)
+                error_message = receive_bounded(self._sync, response.payload_length)
                 error = FATALERRORMESSAGE.get(
                     response.control_code,
                     f"device-defined error {response.control_code}",
@@ -1404,8 +1557,7 @@ class Instrument:
 
 
 # the following two routines are only used for debugging.
-# they are commented out because their f-strings use a feature
-# that is a syntax error in Python versions < 3.7
+# they are commented out to keep them out of normal runs.
 
 # def rxdecode(header):
 #     (

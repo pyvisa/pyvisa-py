@@ -20,6 +20,7 @@ def test_status_query_uses_most_recent_message_id(
     last_message_id, next_message_id, expected_message_id
 ):
     instrument = object.__new__(Instrument)
+    instrument._rx_partial = bytearray()
     instrument._async_channel = MagicMock()
     instrument._async_channel.request.return_value = AsyncMessage(
         "AsyncStatusResponse", 0x42, 0, b""

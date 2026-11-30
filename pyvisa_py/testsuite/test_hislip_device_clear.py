@@ -7,7 +7,12 @@ from unittest.mock import MagicMock
 import pytest
 
 from pyvisa import constants
-from pyvisa_py.protocols.hislip import Instrument, RxHeader, send_msg
+from pyvisa_py.protocols.hislip import (
+    CancellableSocket,
+    Instrument,
+    RxHeader,
+    send_msg,
+)
 from pyvisa_py.tcpip import TCPIPInstrHiSLIP
 
 
@@ -27,6 +32,8 @@ def test_device_clear_discards_pending_messages_and_uses_final_features():
         server_thread.start()
 
         instrument = object.__new__(Instrument)
+
+        instrument._rx_partial = bytearray()
         instrument._sync = client
         instrument._async_channel = MagicMock()
         instrument._message_id = 0xFFFF_FF00
@@ -73,7 +80,9 @@ def test_device_clear_discards_partially_read_message():
         server_thread.start()
 
         instrument = object.__new__(Instrument)
-        instrument._sync = client
+
+        instrument._rx_partial = bytearray()
+        instrument._sync = CancellableSocket(client)
         instrument._async_channel = MagicMock()
         instrument._message_id = 0xFFFF_FF00
         instrument._last_message_id = 0xFFFF_FF00
@@ -101,6 +110,7 @@ def test_device_clear_discards_partially_read_message():
         assert instrument.last_message_id is None
     finally:
         server.close()
+        instrument._sync.close()
         client.close()
 
 
@@ -112,7 +122,9 @@ def test_send_discards_partially_read_message():
         send_msg(server, "DataEnd", 0, 0xFFFF_FFFF, b"partial-and-remaining-payload")
 
         instrument = object.__new__(Instrument)
-        instrument._sync = client
+
+        instrument._rx_partial = bytearray()
+        instrument._sync = CancellableSocket(client)
         instrument._max_msg_size = 4096
         instrument._message_id = 0xFFFF_FF00
         instrument._last_message_id = 0xFFFF_FF00
@@ -136,6 +148,7 @@ def test_send_discards_partially_read_message():
         assert instrument.receive(4096) == b"fresh\n"
     finally:
         server.close()
+        instrument._sync.close()
         client.close()
 
 
@@ -147,6 +160,8 @@ def test_device_clear_does_not_discard_fatal_error():
         send_msg(server, "FatalError", 0, 0, b"device failed")
 
         instrument = object.__new__(Instrument)
+
+        instrument._rx_partial = bytearray()
         instrument._payload_remaining = 0
         instrument._sync = client
 

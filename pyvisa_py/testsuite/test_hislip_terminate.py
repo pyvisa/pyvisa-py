@@ -5,6 +5,7 @@ Tests the CancellableSocket, HiSLIPInterruptedError, and the terminate/
 complete_terminate flow without requiring a real instrument.
 """
 
+import select
 import socket
 import struct
 import threading
@@ -194,6 +195,48 @@ class TestHiSLIPInterruptedInHeader:
         assert header.message_parameter == 0xFFFF_FF00
 
 
+class TestWaitReadable:
+    """wait_readable must cope with the timeouts VISA can produce."""
+
+    def setup_method(self):
+        self.a, self.b = socket.socketpair()
+
+    def teardown_method(self):
+        self.a.close()
+        self.b.close()
+
+    def test_infinite_visa_timeout_does_not_overflow(self):
+        from pyvisa_py.protocols.hislip import wait_readable
+
+        self.b.sendall(b"x")
+        # What TCPIPInstrHiSLIP._set_timeout produces for VI_TMO_INFINITE.
+        assert wait_readable([self.a], 1e-3 * 0xFFFFFFFF) == [self.a]
+
+    def test_timeout_is_clamped_to_the_largest_poll_value(self):
+        from pyvisa_py.protocols import hislip
+
+        with patch.object(select, "poll") as poll_factory:
+            poller = poll_factory.return_value
+            poller.poll.return_value = []
+            hislip.wait_readable([self.a], 1e-3 * 0xFFFFFFFF)
+
+        poller.poll.assert_called_once_with((1 << 31) - 1)
+
+    def test_immediate_timeout(self):
+        from pyvisa_py.protocols.hislip import wait_readable
+
+        assert wait_readable([self.a], 0) == []
+
+    def test_zero_timeout_raises_socket_timeout_not_blocking_error(self):
+        sock = CancellableSocket(self.a.dup())
+        try:
+            sock.settimeout(0)
+            with pytest.raises(socket.timeout):
+                sock.recv_into(bytearray(4), 4)
+        finally:
+            sock.close()
+
+
 class TestInstrumentReceive:
     """Test HiSLIP payload termination and buffering."""
 
@@ -203,6 +246,7 @@ class TestInstrumentReceive:
         self.server, client_raw = socket.socketpair()
         self.client = CancellableSocket(client_raw)
         self.instrument = object.__new__(Instrument)
+        self.instrument._rx_partial = bytearray()
         self.instrument._sync = self.client
         self.instrument._receiving = threading.Event()
         self.instrument._last_message_id = None
@@ -227,6 +271,46 @@ class TestInstrumentReceive:
             len(payload),
         )
         self.server.sendall(header + payload)
+
+    def test_empty_dataend_with_termchar(self):
+        self._send_packet("Data", b"abc")
+        self._send_packet("DataEnd", b"")
+
+        assert self.instrument.receive(4096, termination_char=ord("\n")) == b"abc"
+        assert self.instrument._last_read_rmt is True
+
+    def test_timeout_mid_payload_keeps_stream_in_sync(self):
+        self.client.settimeout(0.1)
+        header = struct.pack(
+            HEADER_FORMAT, b"HS", MESSAGETYPE["DataEnd"], 0, 0xFFFF_FFFF, 6
+        )
+        self.server.sendall(header + b"abc")
+
+        with pytest.raises(socket.timeout):
+            self.instrument.receive(4096)
+        assert self.instrument._payload_remaining == 3
+
+        self.server.sendall(b"def")
+        assert self.instrument.receive(4096) == b"def"
+
+    def test_timeout_mid_header_keeps_stream_in_sync(self):
+        self.client.settimeout(0.1)
+        header = struct.pack(
+            HEADER_FORMAT, b"HS", MESSAGETYPE["DataEnd"], 0, 0xFFFF_FFFF, 3
+        )
+        self.server.sendall(header[:5])
+
+        with pytest.raises(socket.timeout):
+            self.instrument.receive(4096)
+
+        self.server.sendall(header[5:] + b"abc")
+        assert self.instrument.receive(4096) == b"abc"
+
+    def test_stale_cancel_does_not_abort_next_receive(self):
+        self.client.cancel()
+        self._send_packet("DataEnd", b"abc")
+
+        assert self.instrument.receive(4096) == b"abc"
 
     def test_termchar_preserves_dataend_remainder(self):
         self._send_packet("DataEnd", b"abc\nrest")
@@ -711,6 +795,7 @@ class TestAsyncChannelDispatcher:
         server, client_raw = socket.socketpair()
         server.settimeout(2.0)
         instrument = object.__new__(Instrument)
+        instrument._rx_partial = bytearray()
         instrument._async_channel = AsyncChannel(client_raw)
         instrument._rmt = 1
         instrument._message_id = 0xFFFF_FF00
@@ -795,6 +880,8 @@ class TestInstrumentTerminate:
         from pyvisa_py.protocols.hislip import Instrument
 
         inst = object.__new__(Instrument)
+
+        inst._rx_partial = bytearray()
         inst._sync = MagicMock()
         inst._async = MagicMock()
         inst._sync.getsockopt.return_value = 1
@@ -814,6 +901,8 @@ class TestInstrumentTerminate:
         from pyvisa_py.protocols.hislip import Instrument
 
         inst = object.__new__(Instrument)
+
+        inst._rx_partial = bytearray()
         mock_sync = MagicMock(spec=CancellableSocket)
         inst._sync = mock_sync
         inst._receiving = threading.Event()
@@ -833,6 +922,8 @@ class TestInstrumentTerminate:
         from pyvisa_py.protocols.hislip import Instrument
 
         inst = object.__new__(Instrument)
+
+        inst._rx_partial = bytearray()
         mock_sync = MagicMock(spec=CancellableSocket)
         mock_sync.gettimeout.return_value = 5.0
         # Make recv return empty to end drain loop
@@ -883,6 +974,7 @@ class TestInstrumentTerminate:
         server, client_raw = socket.socketpair()
         client = CancellableSocket(client_raw)
         inst = object.__new__(Instrument)
+        inst._rx_partial = bytearray()
         inst._sync = client
         inst._receiving = threading.Event()
         inst._receive_state_lock = threading.Lock()

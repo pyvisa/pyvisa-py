@@ -118,4 +118,5 @@ def test_highlevel_open_access_modes_preserve_open_timeout(
     with pytest.raises(errors.VisaIOError):
         library.open(resource_manager, resource_name, access_mode, 2500)
 
-    assert seen == [2.5]
+    # one connection attempt per resolved address
+    assert set(seen) == {2.5}

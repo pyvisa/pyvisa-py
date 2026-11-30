@@ -42,6 +42,7 @@ def test_async_control_uses_most_recent_message_id(
     expected_message_id,
 ):
     instrument = object.__new__(Instrument)
+    instrument._rx_partial = bytearray()
     instrument._async_channel = MagicMock()
     instrument._async_channel.request.return_value = AsyncMessage(
         expected_response, 0, 0, b""
