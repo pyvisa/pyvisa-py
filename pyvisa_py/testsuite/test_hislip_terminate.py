@@ -312,6 +312,42 @@ class TestInstrumentReceive:
 
         assert self.instrument.receive(4096) == b"abc"
 
+    def test_stale_interrupted_is_discarded_and_new_response_read(self):
+        """Interrupted for an abandoned earlier read must not abort the next one."""
+
+        def packet(msg_type, message_id, payload=b""):
+            return (
+                struct.pack(
+                    HEADER_FORMAT,
+                    b"HS",
+                    MESSAGETYPE[msg_type],
+                    0,
+                    message_id,
+                    len(payload),
+                )
+                + payload
+            )
+
+        self.instrument._last_message_id = 0xFFFF_FF02
+        self.server.sendall(
+            packet("Data", 0xFFFF_FF00, b"old response")
+            + packet("Interrupted", 0xFFFF_FF00)
+            + packet("DataEnd", 0xFFFF_FF02, b"new response")
+        )
+
+        assert self.instrument.receive(4096) == b"new response"
+
+    def test_interrupted_for_current_message_aborts(self):
+        self.instrument._last_message_id = 0xFFFF_FF02
+        self.server.sendall(
+            struct.pack(
+                HEADER_FORMAT, b"HS", MESSAGETYPE["Interrupted"], 0, 0xFFFF_FF02, 0
+            )
+        )
+
+        with pytest.raises(HiSLIPInterruptedError):
+            self.instrument.receive(4096)
+
     def test_termchar_preserves_dataend_remainder(self):
         self._send_packet("DataEnd", b"abc\nrest")
 

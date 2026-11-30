@@ -1208,10 +1208,27 @@ class Instrument:
                     break
 
             if header.msg_type == "Interrupted":
-                # Server sent Interrupted in response to AsyncDeviceClear.
-                # Per IVI-6.1, the client should discard buffered data and
-                # signal the abort to the caller.
-                raise HiSLIPInterruptedError(header.message_parameter)
+                if (
+                    self.last_message_id is not None
+                    and header.message_parameter != self.last_message_id
+                ):
+                    # The server reports the message it interrupted. If that
+                    # is not our most recent message, an earlier read was
+                    # abandoned (e.g. KeyboardInterrupt) and a new message was
+                    # sent before its response was consumed. The old response
+                    # is now fully discarded; the reply to the current message
+                    # follows, so keep reading.
+                    LOGGER.debug(
+                        "Discarding Interrupted for earlier message %#x "
+                        "(current message %#x)",
+                        header.message_parameter,
+                        self.last_message_id,
+                    )
+                else:
+                    # Server sent Interrupted in response to AsyncDeviceClear.
+                    # Per IVI-6.1, the client should discard buffered data and
+                    # signal the abort to the caller.
+                    raise HiSLIPInterruptedError(header.message_parameter)
 
             # we're out of sync.  flush this message and continue.
             receive_flush(self._sync, header.payload_length)
