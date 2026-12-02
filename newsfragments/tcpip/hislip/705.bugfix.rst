@@ -1,0 +1,6 @@
+Fix several HiSLIP receive and send bugs: a timeout in the middle of a message no
+longer desynchronizes the stream, an empty ``DataEnd`` is handled with a
+termination character enabled, empty writes send an empty ``DataEnd``, sockets
+are closed if opening a session fails, and ``VI_TMO_INFINITE`` no longer
+overflows ``poll()``. Messages from the server are now validated and bounded
+instead of relying on ``assert``.

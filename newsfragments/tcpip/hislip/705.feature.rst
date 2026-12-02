@@ -1,0 +1,3 @@
+Clear the device before the next HiSLIP write or trigger after a read was
+interrupted by ``KeyboardInterrupt``, so the instrument stops sending the
+abandoned response. The clear can be resumed if it is interrupted too.

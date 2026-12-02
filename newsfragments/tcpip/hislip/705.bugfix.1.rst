@@ -1,0 +1,2 @@
+Do not fail the next HiSLIP read with ``VI_ERROR_ABORT`` when it sees the
+``Interrupted`` message for an earlier, abandoned read.

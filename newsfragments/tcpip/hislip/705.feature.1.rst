@@ -1,0 +1,2 @@
+Add shared lock support for HiSLIP resources, including
+``VI_ATTR_RSRC_LOCK_STATE`` reporting ``VI_SHARED_LOCK``.

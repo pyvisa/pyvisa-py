@@ -212,6 +212,9 @@ class TestWaitReadable:
         # What TCPIPInstrHiSLIP._set_timeout produces for VI_TMO_INFINITE.
         assert wait_readable([self.a], 1e-3 * 0xFFFFFFFF) == [self.a]
 
+    @pytest.mark.skipif(
+        not hasattr(select, "poll"), reason="select.poll is not available (Windows)"
+    )
     def test_timeout_is_clamped_to_the_largest_poll_value(self):
         from pyvisa_py.protocols import hislip
 
@@ -221,6 +224,16 @@ class TestWaitReadable:
             hislip.wait_readable([self.a], 1e-3 * 0xFFFFFFFF)
 
         poller.poll.assert_called_once_with((1 << 31) - 1)
+
+    def test_falls_back_to_select_without_poll(self, monkeypatch):
+        """Platforms without select.poll (Windows) use select.select."""
+        from pyvisa_py.protocols.hislip import wait_readable
+
+        monkeypatch.delattr(select, "poll", raising=False)
+
+        assert wait_readable([self.a], 0) == []
+        self.b.sendall(b"x")
+        assert wait_readable([self.a], 1e-3 * 0xFFFFFFFF) == [self.a]
 
     def test_immediate_timeout(self):
         from pyvisa_py.protocols.hislip import wait_readable
