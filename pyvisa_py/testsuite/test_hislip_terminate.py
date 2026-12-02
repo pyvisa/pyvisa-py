@@ -195,6 +195,20 @@ class TestHiSLIPInterruptedInHeader:
         assert header.message_parameter == 0xFFFF_FF00
 
 
+def _packet(msg_type, message_id, payload=b""):
+    return (
+        struct.pack(
+            HEADER_FORMAT,
+            b"HS",
+            MESSAGETYPE[msg_type],
+            0,
+            message_id,
+            len(payload),
+        )
+        + payload
+    )
+
+
 class TestWaitReadable:
     """wait_readable must cope with the timeouts VISA can produce."""
 
@@ -325,38 +339,44 @@ class TestInstrumentReceive:
 
         assert self.instrument.receive(4096) == b"abc"
 
-    def test_stale_interrupted_is_discarded_and_new_response_read(self):
+    @pytest.mark.parametrize(
+        "interrupted_id",
+        [
+            0xFFFF_FF00,  # the abandoned message (seen on Keysight scopes)
+            0xFFFF_FF02,  # the newest message (seen on an R&S FSWP)
+        ],
+    )
+    def test_expected_interrupted_is_discarded_whatever_its_id(self, interrupted_id):
         """Interrupted for an abandoned earlier read must not abort the next one."""
-
-        def packet(msg_type, message_id, payload=b""):
-            return (
-                struct.pack(
-                    HEADER_FORMAT,
-                    b"HS",
-                    MESSAGETYPE[msg_type],
-                    0,
-                    message_id,
-                    len(payload),
-                )
-                + payload
-            )
-
         self.instrument._last_message_id = 0xFFFF_FF02
+        self.instrument._response_outstanding = True
+        self.instrument._stale_interrupt_expected = True
         self.server.sendall(
-            packet("Data", 0xFFFF_FF00, b"old response")
-            + packet("Interrupted", 0xFFFF_FF00)
-            + packet("DataEnd", 0xFFFF_FF02, b"new response")
+            _packet("Data", 0xFFFF_FF00, b"old response")
+            + _packet("Interrupted", interrupted_id)
+            + _packet("DataEnd", 0xFFFF_FF02, b"new response")
         )
 
         assert self.instrument.receive(4096) == b"new response"
+        # The whole new response was read: nothing is outstanding any more.
+        assert self.instrument._response_outstanding is False
+        assert self.instrument._stale_interrupt_expected is False
 
-    def test_interrupted_for_current_message_aborts(self):
+    def test_only_one_interrupted_is_discarded(self):
         self.instrument._last_message_id = 0xFFFF_FF02
+        self.instrument._stale_interrupt_expected = True
         self.server.sendall(
-            struct.pack(
-                HEADER_FORMAT, b"HS", MESSAGETYPE["Interrupted"], 0, 0xFFFF_FF02, 0
-            )
+            _packet("Interrupted", 0xFFFF_FF02) + _packet("Interrupted", 0xFFFF_FF02)
         )
+
+        with pytest.raises(HiSLIPInterruptedError):
+            self.instrument.receive(4096)
+
+    @pytest.mark.parametrize("interrupted_id", [0xFFFF_FF00, 0xFFFF_FF02])
+    def test_unexpected_interrupted_aborts(self, interrupted_id):
+        """Without an abandoned response, Interrupted still aborts the read."""
+        self.instrument._last_message_id = 0xFFFF_FF02
+        self.server.sendall(_packet("Interrupted", interrupted_id))
 
         with pytest.raises(HiSLIPInterruptedError):
             self.instrument.receive(4096)
@@ -1367,3 +1387,88 @@ class TestHighlevelTerminate:
 
         result = lib.terminate(999, None, None)
         assert result == StatusCode.error_invalid_object
+
+
+class TestResponseTracking:
+    """Which sends/reads mark an unread response, and when it is forgotten."""
+
+    def setup_method(self):
+        from pyvisa_py.protocols.hislip import Instrument
+
+        self.server, client_raw = socket.socketpair()
+        self.client = CancellableSocket(client_raw)
+        self.server.settimeout(2)
+        self.client.settimeout(2)
+        inst = object.__new__(Instrument)
+        inst._rx_partial = bytearray()
+        inst._sync = self.client
+        inst._max_msg_size = 64
+        inst._message_id = 0xFFFF_FF00
+        inst._last_message_id = None
+        inst._rmt = 0
+        inst._payload_remaining = 0
+        inst._msg_type = ""
+        inst._last_read_rmt = False
+        inst._last_read_termchar = False
+        inst._receiving = threading.Event()
+        inst._receive_state_lock = threading.Lock()
+        self.inst = inst
+
+    def teardown_method(self):
+        self.client.close()
+        self.server.close()
+
+    def test_first_query_expects_nothing(self):
+        self.inst.send(b"*IDN?\n")
+
+        assert self.inst._response_outstanding is True
+        assert self.inst._stale_interrupt_expected is False
+
+    def test_query_sent_while_reply_unread_expects_interrupted(self):
+        self.inst.send(b"*IDN?\n")
+        self.inst.send(b"*IDN?\n")
+
+        assert self.inst._stale_interrupt_expected is True
+
+    def test_reading_the_whole_reply_forgets_it(self):
+        self.inst.send(b"*IDN?\n")
+        self.server.sendall(_packet("DataEnd", self.inst.last_message_id, b"reply"))
+        assert self.inst.receive(4096) == b"reply"
+
+        self.inst.send(b"*IDN?\n")
+
+        assert self.inst._stale_interrupt_expected is False
+
+    def test_partial_read_leaves_the_reply_outstanding(self):
+        self.inst.send(b"*IDN?\n")
+        self.server.sendall(
+            _packet("DataEnd", self.inst.last_message_id, b"0123456789")
+        )
+        assert self.inst.receive(4) == b"0123"
+
+        self.inst.send(b"*IDN?\n")
+
+        assert self.inst._stale_interrupt_expected is True
+
+    def test_a_chunked_write_does_not_flag_itself(self):
+        # 200 bytes with a 48-byte payload limit: Data, Data, ..., DataEnd
+        self.inst.send(b"x" * 200)
+
+        assert self.inst._stale_interrupt_expected is False
+
+    def test_trigger_expects_a_reply_too(self):
+        self.inst.trigger()
+        assert self.inst._response_outstanding is True
+
+        self.inst.trigger()
+        assert self.inst._stale_interrupt_expected is True
+
+    def test_a_device_clear_forgets_everything(self):
+        self.inst._response_outstanding = True
+        self.inst._stale_interrupt_expected = True
+        self.inst._perform_device_clear = MagicMock()
+
+        self.inst.device_clear()
+
+        assert self.inst._response_outstanding is False
+        assert self.inst._stale_interrupt_expected is False

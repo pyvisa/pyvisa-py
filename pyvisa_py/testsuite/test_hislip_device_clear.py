@@ -245,11 +245,16 @@ def test_resync_after_interrupted_read_consumes_whole_messages():
         instrument._needs_resync = True
         instrument._async_channel.wait.return_value = SimpleNamespace(control_code=0)
 
+        instrument._response_outstanding = True
+        instrument._stale_interrupt_expected = True
+
         assert instrument.resync_if_needed() is True
         server_thread.join(timeout=1)
 
         assert not server_thread.is_alive()
         assert [m.msg_type for m in received_messages] == ["DeviceClearComplete"]
+        assert instrument._response_outstanding is False
+        assert instrument._stale_interrupt_expected is False
         assert instrument._needs_resync is False
         assert instrument._message_id == 0xFFFF_FF00
         assert instrument.last_message_id is None

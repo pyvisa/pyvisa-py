@@ -906,6 +906,13 @@ class Instrument:
     # already seen (a second AsyncDeviceClear during a clear is never
     # acknowledged). 0: not started, 1: AsyncDeviceClear sent, 2: it was
     # acknowledged, 3: DeviceClearComplete sent.
+    # Reply tracking, to recognize the Interrupted a server sends when a new
+    # message arrives while the reply to an earlier one is still unread.
+    # _response_outstanding: a query/trigger was sent and its END not yet read.
+    # _stale_interrupt_expected: a message was sent while that was the case.
+    _response_outstanding: bool = False
+    _stale_interrupt_expected: bool = False
+
     _resync_stage: int = 0
     _resync_pending: Optional[_PendingRequest] = None
     _resync_feature: int = 0
@@ -1216,6 +1223,10 @@ class Instrument:
             if len(recv_buffer) > max_len:
                 raise MemoryError("scribbled past end of recv_buffer")
 
+            if self._last_read_rmt:
+                # The whole response has been read.
+                self._response_outstanding = False
+                self._stale_interrupt_expected = False
             return bytes(recv_buffer)
         except KeyboardInterrupt:
             # The user abandoned this transfer, but the instrument may still be
@@ -1271,21 +1282,22 @@ class Instrument:
                     break
 
             if header.msg_type == "Interrupted":
-                if (
-                    self.last_message_id is not None
-                    and header.message_parameter != self.last_message_id
-                ):
-                    # The server reports the message it interrupted. If that
-                    # is not our most recent message, an earlier read was
-                    # abandoned (e.g. KeyboardInterrupt) and a new message was
-                    # sent before its response was consumed. The old response
-                    # is now fully discarded; the reply to the current message
-                    # follows, so keep reading.
+                if self._stale_interrupt_expected:
+                    # An earlier response was left unread (read abandoned,
+                    # e.g. by KeyboardInterrupt or a timeout) and a new message
+                    # was sent. The server discards the old response and sends
+                    # Interrupted, then replies to the new message. Servers
+                    # disagree on the MessageID it carries (the interrupted
+                    # message for some, the newest one for others), so it is
+                    # not used. Keep reading for the reply to the new message.
+                    self._stale_interrupt_expected = False
                     LOGGER.debug(
-                        "Discarding Interrupted for earlier message %#x "
-                        "(current message %#x)",
+                        "Discarding Interrupted (id %#x) for an abandoned response "
+                        "(current message %s)",
                         header.message_parameter,
-                        self.last_message_id,
+                        None
+                        if self.last_message_id is None
+                        else f"{self.last_message_id:#x}",
                     )
                 else:
                     # Server sent Interrupted in response to AsyncDeviceClear.
@@ -1303,6 +1315,7 @@ class Instrument:
         # reset messageID and resume normal opreation
         self._message_id = 0xFFFF_FF00
         self.last_message_id = None
+        self._reset_response_tracking()
 
     def _perform_device_clear(self) -> None:
         self._async_channel.begin_device_clear()
@@ -1423,6 +1436,7 @@ class Instrument:
         # 4. Reset all protocol state
         self._message_id = 0xFFFF_FF00
         self.last_message_id = None
+        self._reset_response_tracking()
 
     def _reset_resync_progress(self) -> None:
         self._resync_stage = 0
@@ -1700,27 +1714,41 @@ class Instrument:
 
             self._flush_payload(response.payload_length)
 
+    def _begin_message(self) -> None:
+        """Bookkeeping before a new message is sent on the sync channel."""
+        self._discard_pending_sync_payload()
+        if self._response_outstanding:
+            # The reply to an earlier message was never fully read, so the
+            # server will interrupt it when this message arrives.
+            self._stale_interrupt_expected = True
+
+    def _reset_response_tracking(self) -> None:
+        self._response_outstanding = False
+        self._stale_interrupt_expected = False
+
     def trigger(self) -> None:
         """send a Trigger packet on the sync channel"""
         self.resync_if_needed()
-        self._discard_pending_sync_payload()
+        self._begin_message()
         send_msg(self._sync, "Trigger", self._rmt, self._message_id)
         self.last_message_id = self._message_id
         self._message_id = (self._message_id + 2) & 0xFFFF_FFFF
+        self._response_outstanding = True
 
     def _send_data_packet(self, payload: BytesBuffer) -> None:
         """send a Data packet on the sync channel"""
-        self._discard_pending_sync_payload()
+        self._begin_message()
         send_msg(self._sync, "Data", self._rmt, self._message_id, payload)
         self.last_message_id = self._message_id
         self._message_id = (self._message_id + 2) & 0xFFFF_FFFF
 
     def _send_data_end_packet(self, payload: BytesBuffer) -> None:
         """send a DataEnd packet on the sync channel"""
-        self._discard_pending_sync_payload()
+        self._begin_message()
         send_msg(self._sync, "DataEnd", self._rmt, self._message_id, payload)
         self.last_message_id = self._message_id
         self._message_id = (self._message_id + 2) & 0xFFFF_FFFF
+        self._response_outstanding = True
 
     def fatal_error(self, error: str, error_message: str = "") -> None:
         err_msg = (error_message or error).encode()
