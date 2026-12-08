@@ -1063,7 +1063,9 @@ class GPIBInterface(_GPIBCommon):
         ifc = self.controller
 
         if attribute == constants.VI_ATTR_GPIB_CIC_STATE:
-            # ibsta CIC = 0x0020
+            # ibsta() only reports the status of the last call, which may have
+            # been made on another descriptor: refresh it first.
+            ifc.wait(0)
             if ifc.ibsta() & gpib_constants.status.CIC:
                 return constants.VI_TRUE, StatusCode.success
             else:
