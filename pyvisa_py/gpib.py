@@ -634,7 +634,12 @@ class _GPIBCommon(Session):
             return ifc.ask(gpib_constants.ask.IbaEOSchar), StatusCode.success
 
         elif attribute == ResourceAttribute.termchar_enabled:
-            return ifc.ask(gpib_constants.ask.IbaEOSrd), StatusCode.success
+            # linux-gpib returns the REOS bit (0x400), not a boolean
+            enabled = ifc.ask(gpib_constants.ask.IbaEOSrd) != 0
+            return (
+                constants.VI_TRUE if enabled else constants.VI_FALSE,
+                StatusCode.success,
+            )
 
         raise UnknownAttribute(attribute)
 
