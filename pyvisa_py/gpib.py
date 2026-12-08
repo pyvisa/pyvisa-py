@@ -1004,15 +1004,27 @@ class GPIBInterface(_GPIBCommon):
         """
         # ibpct need to get the device id matching the primary and secondary address
         LOGGER.debug("GPIB.pass control")
+        if secondary_address == constants.VI_NO_SEC_ADDR:
+            sad = gpib_constants.sad.NO_SAD.value
+        else:
+            sad = secondary_address + gpib_constants.sad.FIRST_SAD
         try:
-            did = gpib.dev(self.parsed.board, primary_address, secondary_address)
+            did = gpib.dev(int(self.parsed.board), primary_address, sad)
         except gpib.GpibError:
             LOGGER.exception(
                 "Failed to get id for %s, %d", primary_address, secondary_address
             )
             return StatusCode.error_resource_not_found
 
-        status = gpib_lib.ibpct(did)
+        try:
+            status = gpib_lib.ibpct(did)
+        finally:
+            try:
+                gpib.close(did)
+            except gpib.GpibError:
+                # linux-gpib refuses to close a device descriptor once the
+                # board passed control and is no longer CIC.
+                LOGGER.debug("Failed to close descriptor %d", did, exc_info=True)
         return convert_gpib_status(status)
 
     def _get_attribute(self, attribute: ResourceAttribute) -> Tuple[Any, StatusCode]:
