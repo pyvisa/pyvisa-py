@@ -17,7 +17,13 @@ from pyvisa.rname import GPIBInstr, GPIBIntfc, parse_resource_name
 
 from . import gpib_constants, prologix
 from .common import LOGGER
-from .sessions import Session, UnavailableSession, UnknownAttribute, VISARMSession
+from .sessions import (
+    OpenError,
+    Session,
+    UnavailableSession,
+    UnknownAttribute,
+    VISARMSession,
+)
 
 
 # NOTE dummy implementation that is overwritten when a GPIB library is found
@@ -359,17 +365,21 @@ class _GPIBCommon(Session):
             pad = int(self.parsed.primary_address)
             if self.parsed.secondary_address is not None:
                 sad = int(self.parsed.secondary_address) + gpib_constants.sad.FIRST_SAD
-            # Used to talk to a specific resource
-            self.interface = Gpib(
-                name=minor,
-                pad=pad,
-                sad=sad,
-                timeout=timeout,
-                send_eoi=send_eoi,
-                eos_mode=eos_mode,
-            )
-        # Bus wide operation
-        self.controller = Gpib(name=minor)
+        try:
+            if isinstance(self.parsed, GPIBInstr):
+                # Used to talk to a specific resource
+                self.interface = Gpib(
+                    name=minor,
+                    pad=pad,
+                    sad=sad,
+                    timeout=timeout,
+                    send_eoi=send_eoi,
+                    eos_mode=eos_mode,
+                )
+            # Bus wide operation
+            self.controller = Gpib(name=minor)
+        except gpib.GpibError as e:
+            raise OpenError() from e
 
         # Force timeout and termchar settings to interface
         # This uses the setter, so it can do fancy stuff.
