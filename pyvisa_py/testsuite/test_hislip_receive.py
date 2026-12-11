@@ -4,6 +4,7 @@ import socket
 import struct
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import pytest
 
@@ -207,24 +208,60 @@ def test_wildcard_data_is_valid(link, session):
     assert session.read(100) == (b"prefix-fresh", constants.StatusCode.success)
 
 
-def test_read_drains_response_while_write_is_backpressured(link, session):
+@contextmanager
+def hold_sync_payload(monkeypatch, sock, *, fail=False):
+    """Hold a real frame's payload outside the transaction lock."""
+    header_remaining = HEADER_SIZE
+    release_payload = threading.Event()
+    send_nowait = sock.send_nowait
+    wait_writable = sock._wait_writable
+
+    def send(data, flags=0):
+        nonlocal header_remaining
+        if header_remaining:
+            sent = send_nowait(data[:header_remaining], flags)
+            header_remaining -= sent
+            return sent
+        if fail:
+            raise OSError("test write failure after the header")
+        return send_nowait(data, flags)
+
+    def wait(timeout):
+        if not header_remaining:
+            assert release_payload.wait(3), "test did not release the sync payload"
+        wait_writable(timeout)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(sock, "send_nowait", send)
+        scoped.setattr(sock, "_wait_writable", wait)
+        try:
+            yield release_payload
+        finally:
+            release_payload.set()
+
+
+def test_read_drains_response_while_write_is_backpressured(link, session, monkeypatch):
     instrument, server = link
     size = 256 * 1024
     command, response = b"W" * size, b"R" * size
     instrument._max_msg_size = 2 * size
     for sock in (instrument._sync, server):
         sock.settimeout(2)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
 
     previous_id = instrument.last_message_id
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with (
+        ThreadPoolExecutor(max_workers=2) as pool,
+        hold_sync_payload(monkeypatch, instrument._sync) as release_payload,
+    ):
         write = pool.submit(instrument.send, command)
         header = RxHeader(server)
         assert header.payload_length == size
         read = pool.submit(session.read, size)
         send_msg(server, "DataEnd", 0, previous_id, response)
+        assert not write.done()
+        assert instrument.last_message_id == previous_id
         assert read.result(timeout=3) == (response, constants.StatusCode.success)
+        release_payload.set()
         assert receive_exact(server, size) == command
         assert write.result(timeout=3) == size
 
@@ -360,10 +397,8 @@ def test_status_during_partial_rmt_frame(link, monkeypatch, fail):
     instrument, peer = link
     size = 256 * 1024
     instrument._max_msg_size = 2 * size
-    instrument._sync.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
     instrument._sync.settimeout(2)
     peer.settimeout(2)
-    peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
     status_peer, raw = socket.socketpair()
     status_peer.settimeout(2)
     raw.settimeout(2)
@@ -382,7 +417,12 @@ def test_status_during_partial_rmt_frame(link, monkeypatch, fail):
         old_id = instrument.last_message_id
         send_msg(peer, "DataEnd", 0, old_id, b"old")
         assert instrument.receive() == b"old"
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with (
+            ThreadPoolExecutor(max_workers=3) as pool,
+            hold_sync_payload(
+                monkeypatch, instrument._sync, fail=fail
+            ) as release_payload,
+        ):
             write = pool.submit(instrument.send, b"W" * size)
             _, kind, rmt, message_id, length = struct.unpack(
                 HEADER_FORMAT, receive_exact(peer, HEADER_SIZE)
@@ -395,9 +435,12 @@ def test_status_during_partial_rmt_frame(link, monkeypatch, fail):
             assert RxHeader(status_peer).msg_type == "AsyncLockInfo"
             send_msg(status_peer, "AsyncLockInfoResponse", 0, 0)
             assert info.result(timeout=1) == 0
+            assert not write.done()
+            release_payload.set()
             if fail:
-                peer.close()
-                with pytest.raises(OSError):
+                with pytest.raises(
+                    OSError, match="test write failure after the header"
+                ):
                     write.result(timeout=3)
             else:
                 assert receive_exact(peer, size) == b"W" * size
