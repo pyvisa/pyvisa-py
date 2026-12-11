@@ -43,7 +43,10 @@ Describe the user-facing change and why it is needed.
 - [ ] When a PR affects multiple transports or protocols, create one fragment for each affected section instead of combining them in a single entry.
 - [ ] Chosen fragment type: `feature`, `bugfix`, `doc`, `removal`, or `misc`.
 - [ ] If the PR does not require a changelog entry, add the `no-news-required` label instead of creating a fragment.
-- [ ] Adapted faq.rst and/or compliance.rst to reflect any changes in compliance
+
+## Documentation
+
+- [ ] Adapt faq.rst if it requires major attention, and/or adapt compliance.rst if there are changes in compliance (unless it is a full repair of something that was not mentioned before as non-compliant).
 
 ## Testing
 
