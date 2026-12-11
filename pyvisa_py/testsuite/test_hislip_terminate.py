@@ -92,6 +92,20 @@ class TestCancellableSocket:
         with pytest.raises(socket.timeout):
             self.client.recv_into(buf, 100)
 
+    def test_spurious_readiness_still_obeys_timeout(self, monkeypatch):
+        from pyvisa_py.protocols import hislip
+
+        select = hislip.select.select
+        ready = [self.client]
+
+        def select_once(*args):
+            return ([ready.pop()], [], []) if ready else select(*args)
+
+        monkeypatch.setattr(hislip.select, "select", select_once)
+        self.client.settimeout(0.05)
+        with pytest.raises(socket.timeout):
+            self.client.recv_into(bytearray(4))
+
     def test_sendall_delegates(self):
         """sendall delegates to the underlying socket."""
         self.client.sendall(b"outgoing")
@@ -212,6 +226,7 @@ class TestInstrumentReceive:
         self.instrument._last_read_rmt = False
         self.instrument._last_read_termchar = False
         self.instrument._receive_state_lock = threading.Lock()
+        self.instrument._transaction_lock = threading.Condition()
 
     def teardown_method(self):
         self.client.close()
@@ -706,16 +721,19 @@ class TestAsyncChannelDispatcher:
         server.close()
 
     def test_concurrent_instrument_status_queries_preserve_sync_message_id(self):
-        from pyvisa_py.protocols.hislip import AsyncChannel, Instrument
+        from pyvisa_py.protocols.hislip import AsyncChannel, Instrument, _ChannelSocket
 
         server, client_raw = socket.socketpair()
         server.settimeout(2.0)
         instrument = object.__new__(Instrument)
-        instrument._async_channel = AsyncChannel(client_raw)
+        instrument._async = _ChannelSocket(client_raw)
+        instrument._async_channel = AsyncChannel(instrument._async)
         instrument._rmt = 1
         instrument._message_id = 0xFFFF_FF00
         instrument._last_message_id = None
         instrument._status_query_lock = threading.Lock()
+        instrument._transaction_lock = threading.Condition()
+        instrument._rmt_in_flight = False
         results = []
         errors = []
 
@@ -886,6 +904,7 @@ class TestInstrumentTerminate:
         inst._sync = client
         inst._receiving = threading.Event()
         inst._receive_state_lock = threading.Lock()
+        inst._transaction_lock = threading.Condition()
         inst._msg_type = ""
         inst._payload_remaining = 0
         inst._last_message_id = 0x1234
