@@ -22,3 +22,6 @@ _test/
 
 # auto-generated version file
 version.py
+.github/hooks/deny-git-local.json
+.github/hooks/deny-git-local.py
+pyvisa_py/testsuite/test_git_hook-local.py
