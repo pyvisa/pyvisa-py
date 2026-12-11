@@ -1,0 +1,2 @@
+Add support for shared locks on HiSLIP resources, including the access key and
+the ``VI_ATTR_RSRC_LOCK_STATE`` shared lock state.

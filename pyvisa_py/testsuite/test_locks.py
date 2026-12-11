@@ -160,7 +160,7 @@ def test_hislip_lock_updates_resource_lock_state():
     session = object.__new__(TCPIPInstrHiSLIP)
     session.attrs = {}
     session.interface = MagicMock()
-    session.interface.async_lock_info.side_effect = [0, 1, 0]
+    session.interface.async_lock_status.side_effect = [(0, 0), (1, 1), (0, 0)]
     session.interface.async_lock_request.return_value = "success"
     session.interface.async_lock_release.return_value = "success"
 
@@ -185,6 +185,102 @@ def test_hislip_lock_updates_resource_lock_state():
 
     state, status = library.get_attribute(1, constants.VI_ATTR_RSRC_LOCK_STATE)
     assert (state, status) == (constants.VI_NO_LOCK, constants.StatusCode.success)
+
+
+def _hislip_session():
+    session = object.__new__(TCPIPInstrHiSLIP)
+    session.attrs = {}
+    session.interface = MagicMock()
+    return session
+
+
+def test_hislip_shared_lock_uses_requested_key_as_lock_string():
+    session = _hislip_session()
+    session.interface.async_lock_request.return_value = "success"
+
+    key, status = session.lock(constants.Lock.shared, 1000, "mykey")
+
+    assert (key, status) == ("mykey", constants.StatusCode.success)
+    session.interface.async_lock_request.assert_called_once_with(1000, "mykey")
+
+
+@pytest.mark.parametrize("requested_key", [None, ""])
+def test_hislip_shared_lock_generates_a_key_when_none_requested(requested_key):
+    session = _hislip_session()
+    session.interface.async_lock_request.return_value = "success"
+
+    key, status = session.lock(constants.Lock.shared, 1000, requested_key)
+
+    assert status == constants.StatusCode.success
+    # An empty lock string would request an *exclusive* lock.
+    assert key
+    session.interface.async_lock_request.assert_called_once_with(1000, key)
+
+
+def test_hislip_shared_lock_keys_are_unique():
+    session = _hislip_session()
+    session.interface.async_lock_request.return_value = "success"
+
+    first, _ = session.lock(constants.Lock.shared, 1000)
+    second, _ = session.lock(constants.Lock.shared, 1000)
+
+    assert first != second
+
+
+def test_hislip_shared_lock_failure_returns_no_key():
+    session = _hislip_session()
+    session.interface.async_lock_request.return_value = "failure"
+
+    key, status = session.lock(constants.Lock.shared, 1000, "mykey")
+
+    assert (key, status) == ("", constants.StatusCode.error_resource_locked)
+
+
+@pytest.mark.parametrize("key", ["k" * 256, "k" * 1000, "caf\u00e9", "\u00fc" * 3])
+def test_hislip_shared_lock_rejects_invalid_keys(key):
+    """RULE 3.6.17: too long a key is VI_ERROR_INV_ACCESS_KEY; HiSLIP keys are ASCII."""
+    session = _hislip_session()
+
+    result = session.lock(constants.Lock.shared, 1000, key)
+
+    assert result == ("", constants.StatusCode.error_invalid_access_key)
+    session.interface.async_lock_request.assert_not_called()
+
+
+def test_hislip_shared_lock_accepts_the_longest_key():
+    session = _hislip_session()
+    session.interface.async_lock_request.return_value = "success"
+    key = "k" * 255
+
+    assert session.lock(constants.Lock.shared, 1000, key) == (
+        key,
+        constants.StatusCode.success,
+    )
+
+
+def test_hislip_shared_unlock_accepts_shared_release_response():
+    session = _hislip_session()
+    session.interface.async_lock_release.return_value = "success shared"
+
+    assert session.unlock() == constants.StatusCode.success
+
+
+@pytest.mark.parametrize(
+    ("exclusive", "clients", "expected"),
+    [
+        (0, 0, constants.VI_NO_LOCK),
+        (1, 1, constants.VI_EXCLUSIVE_LOCK),
+        (0, 1, constants.VI_SHARED_LOCK),
+        (0, 3, constants.VI_SHARED_LOCK),
+    ],
+)
+def test_hislip_lock_state_reflects_lock_info(exclusive, clients, expected):
+    session = _hislip_session()
+    session.interface.async_lock_status.return_value = (exclusive, clients)
+
+    state, status = session._get_attribute(constants.VI_ATTR_RSRC_LOCK_STATE)
+
+    assert (state, status) == (expected, constants.StatusCode.success)
 
 
 def test_open_hislip_with_exclusive_lock_failure_closes_connection():
