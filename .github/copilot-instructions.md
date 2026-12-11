@@ -62,9 +62,6 @@ resource implementations are available.
 - Do not perform any git operations other than diff, log, and status. Chained
   commands are permitted only when every Git operation is one of these types.
   Do not perform committing, pushing, or pulling changes.
-- For Copilot harness sessions, `.github/hooks/deny-git.json` enforces this
-  for Git tools and detected terminal commands.
-  It is not an OS-level restriction and cannot prevent indirect Git execution.
 
 ## Coding guidelines
 
