@@ -12,7 +12,7 @@ import threading
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
-from typing import Callable, Deque, Dict, Optional, Tuple
+from typing import Callable, Deque, Dict, Iterator, Optional, Tuple
 
 from pyvisa_py.common import LOGGER, BytesBuffer, MutableBytesBuffer, connect_timeout
 
@@ -134,10 +134,6 @@ class HiSLIPInterruptedError(Exception):
         super().__init__(f"HiSLIP I/O terminated (message_id={message_id:#x})")
 
 
-class _MessageIDMismatch(Exception):
-    """A stale response was discarded; invalidate this read's buffered data."""
-
-
 class CancellableSocket(socket.socket):
     """Socket subclass that supports cross-thread cancellation via select().
 
@@ -206,23 +202,20 @@ class CancellableSocket(socket.socket):
 
 
 def receive_flush(sock: socket.socket, recv_len: int) -> None:
-    """
-    receive exactly 'recv_len' bytes from 'sock'.
-    no explicit timeout is specified, since it is assumed
-    that a call to select indicated that data is available.
-    received data is thrown away and nothing is returned
-    """
-    # limit the size of the recv_buffer to something moderate
-    # in order to limit the impact on virtual memory
-    recv_buffer = bytearray(min(1 << 20, recv_len))
-    bytes_recvd = 0
+    """Discard exactly recv_len bytes from the socket."""
+    for _ in _discard_chunks(sock, recv_len):
+        pass
 
-    while bytes_recvd < recv_len:
-        request_size = min(len(recv_buffer), recv_len - bytes_recvd)
-        data_len = sock.recv_into(recv_buffer, request_size)
+
+def _discard_chunks(sock: socket.socket, recv_len: int) -> Iterator[int]:
+    """Yield the number of bytes discarded by each successful socket read."""
+    recv_buffer = bytearray(min(1 << 20, recv_len))
+    while recv_len:
+        data_len = sock.recv_into(recv_buffer, min(len(recv_buffer), recv_len))
         if data_len == 0:
             raise RuntimeError("Connection was dropped by server.")
-        bytes_recvd += data_len
+        recv_len -= data_len
+        yield data_len
 
 
 def receive_exact(sock: socket.socket, recv_len: int) -> bytearray:
@@ -988,15 +981,14 @@ class Instrument:
                         self._msg_type = ""
                         if not suppress_end:
                             break
-                    try:
-                        self._msg_type, self._payload_remaining = (
-                            self._next_data_header()
-                        )
-                    except _MessageIDMismatch:
-                        recv_buffer.clear()
-                        self._last_read_rmt = False
-                        self._last_read_termchar = False
-                        continue
+                    self._msg_type, self._payload_remaining = self._next_data_header()
+
+                if not self._msg_type:
+                    recv_buffer.clear()
+                    self._last_read_rmt = False
+                    self._last_read_termchar = False
+                    self._discard_pending_sync_payload()
+                    continue
 
                 # Grow the receive buffer if needed
                 start = len(recv_buffer)
@@ -1057,7 +1049,8 @@ class Instrument:
     def _next_data_header(self) -> Tuple[str, int]:
         """
         receive the next data header (either Data or DataEnd), check the
-        message_id, and return the msg_type and payload_length.
+        message_id, and return the msg_type and payload_length. An empty
+        msg_type marks a mismatched payload that must be discarded.
         """
         while True:
             header = RxHeader(self._sync)
@@ -1070,8 +1063,7 @@ class Instrument:
                     and header.message_parameter == 0xFFFF_FFFF
                 ) or header.message_parameter == self.last_message_id:
                     break
-                receive_flush(self._sync, header.payload_length)
-                raise _MessageIDMismatch
+                return "", header.payload_length
 
             if header.msg_type == "Interrupted":
                 # Server sent Interrupted in response to AsyncDeviceClear.
@@ -1355,10 +1347,11 @@ class Instrument:
         return final_feature_bitmap
 
     def _discard_pending_sync_payload(self) -> None:
-        if self._payload_remaining > 0:
-            receive_flush(self._sync, self._payload_remaining)
-            self._payload_remaining = 0
-            self._msg_type = ""
+        if not self._payload_remaining:
+            return
+        self._msg_type = ""
+        for size in _discard_chunks(self._sync, self._payload_remaining):
+            self._payload_remaining -= size
 
     def _receive_device_clear_ack(self, wait: bool) -> Optional[int]:
         self._discard_pending_sync_payload()

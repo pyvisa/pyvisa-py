@@ -1,12 +1,19 @@
 """HiSLIP response MessageID validation over real sockets."""
 
 import socket
+import struct
 import threading
 
 import pytest
 
 from pyvisa import constants
-from pyvisa_py.protocols.hislip import CancellableSocket, Instrument, send_msg
+from pyvisa_py.protocols.hislip import (
+    HEADER_FORMAT,
+    MESSAGETYPE,
+    CancellableSocket,
+    Instrument,
+    send_msg,
+)
 from pyvisa_py.tcpip import TCPIPInstrHiSLIP
 
 
@@ -62,6 +69,25 @@ def test_mismatched_id_discards_buffered_prefix(link, session, kind, payload):
     send_msg(server, kind, 0, 0x2222, payload)
     send_msg(server, "DataEnd", 0, instrument.last_message_id, b"fresh")
 
+    assert session.read(100) == (b"fresh", constants.StatusCode.success)
+
+
+@pytest.mark.parametrize(
+    "kind, message_id", [("DataEnd", 0xFFFF_FFFF), ("Data", 0x2222)]
+)
+def test_discard_resumes_after_timeout(link, session, kind, message_id):
+    instrument, server = link
+    send_msg(server, "Data", 0, instrument.last_message_id, b"old prefix")
+    server.sendall(
+        struct.pack(HEADER_FORMAT, b"HS", MESSAGETYPE[kind], 0, message_id, 4)
+    )
+
+    assert session.read(100) == (b"", constants.StatusCode.error_timeout)
+    server.sendall(b"ab")
+    assert session.read(100) == (b"", constants.StatusCode.error_timeout)
+
+    server.sendall(b"cd")
+    send_msg(server, "DataEnd", 0, instrument.last_message_id, b"fresh")
     assert session.read(100) == (b"fresh", constants.StatusCode.success)
 
 
