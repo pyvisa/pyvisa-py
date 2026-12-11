@@ -1,1 +1,1 @@
-Discard stale data in HiSLIP responses in synchronised mode (related to #687).
+Discard stale data in HiSLIP responses in synchronised mode.
