@@ -17,7 +17,13 @@ from pyvisa.rname import GPIBInstr, GPIBIntfc, parse_resource_name
 
 from . import gpib_constants, prologix
 from .common import LOGGER
-from .sessions import Session, UnavailableSession, UnknownAttribute, VISARMSession
+from .sessions import (
+    OpenError,
+    Session,
+    UnavailableSession,
+    UnknownAttribute,
+    VISARMSession,
+)
 
 
 # NOTE dummy implementation that is overwritten when a GPIB library is found
@@ -359,17 +365,21 @@ class _GPIBCommon(Session):
             pad = int(self.parsed.primary_address)
             if self.parsed.secondary_address is not None:
                 sad = int(self.parsed.secondary_address) + gpib_constants.sad.FIRST_SAD
-            # Used to talk to a specific resource
-            self.interface = Gpib(
-                name=minor,
-                pad=pad,
-                sad=sad,
-                timeout=timeout,
-                send_eoi=send_eoi,
-                eos_mode=eos_mode,
-            )
-        # Bus wide operation
-        self.controller = Gpib(name=minor)
+        try:
+            if isinstance(self.parsed, GPIBInstr):
+                # Used to talk to a specific resource
+                self.interface = Gpib(
+                    name=minor,
+                    pad=pad,
+                    sad=sad,
+                    timeout=timeout,
+                    send_eoi=send_eoi,
+                    eos_mode=eos_mode,
+                )
+            # Bus wide operation
+            self.controller = Gpib(name=minor)
+        except gpib.GpibError as e:
+            raise OpenError() from e
 
         # Force timeout and termchar settings to interface
         # This uses the setter, so it can do fancy stuff.
@@ -634,7 +644,12 @@ class _GPIBCommon(Session):
             return ifc.ask(gpib_constants.ask.IbaEOSchar), StatusCode.success
 
         elif attribute == ResourceAttribute.termchar_enabled:
-            return ifc.ask(gpib_constants.ask.IbaEOSrd), StatusCode.success
+            # linux-gpib returns the REOS bit (0x400), not a boolean
+            enabled = ifc.ask(gpib_constants.ask.IbaEOSrd) != 0
+            return (
+                constants.VI_TRUE if enabled else constants.VI_FALSE,
+                StatusCode.success,
+            )
 
         raise UnknownAttribute(attribute)
 
@@ -1004,15 +1019,27 @@ class GPIBInterface(_GPIBCommon):
         """
         # ibpct need to get the device id matching the primary and secondary address
         LOGGER.debug("GPIB.pass control")
+        if secondary_address == constants.VI_NO_SEC_ADDR:
+            sad = gpib_constants.sad.NO_SAD.value
+        else:
+            sad = secondary_address + gpib_constants.sad.FIRST_SAD
         try:
-            did = gpib.dev(self.parsed.board, primary_address, secondary_address)
+            did = gpib.dev(int(self.parsed.board), primary_address, sad)
         except gpib.GpibError:
             LOGGER.exception(
                 "Failed to get id for %s, %d", primary_address, secondary_address
             )
             return StatusCode.error_resource_not_found
 
-        status = gpib_lib.ibpct(did)
+        try:
+            status = gpib_lib.ibpct(did)
+        finally:
+            try:
+                gpib.close(did)
+            except gpib.GpibError:
+                # linux-gpib refuses to close a device descriptor once the
+                # board passed control and is no longer CIC.
+                LOGGER.debug("Failed to close descriptor %d", did, exc_info=True)
         return convert_gpib_status(status)
 
     def _get_attribute(self, attribute: ResourceAttribute) -> Tuple[Any, StatusCode]:
@@ -1051,7 +1078,9 @@ class GPIBInterface(_GPIBCommon):
         ifc = self.controller
 
         if attribute == constants.VI_ATTR_GPIB_CIC_STATE:
-            # ibsta CIC = 0x0020
+            # ibsta() only reports the status of the last call, which may have
+            # been made on another descriptor: refresh it first.
+            ifc.wait(0)
             if ifc.ibsta() & gpib_constants.status.CIC:
                 return constants.VI_TRUE, StatusCode.success
             else:
