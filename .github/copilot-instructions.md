@@ -61,7 +61,7 @@ resource implementations are available.
 - Do not run ruff as `.venv/bin/ruff` directly; use the virtual environment.
 - Do not perform any git operations other than diff, log, and status. Chained
   commands are permitted only when every Git operation is one of these types.
-  Do not perform committing, pushing, or pulling changes.
+  Do not perform committing, pushing, or pulling changes, unless explicitly instructed to do so.
 
 ## Coding guidelines
 
