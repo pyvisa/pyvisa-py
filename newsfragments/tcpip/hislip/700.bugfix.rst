@@ -1,0 +1,10 @@
+Discard stale data in HiSLIP responses in synchronised mode.
+A write or trigger that fails before sending a message leaves the unread part
+of the previous response available.
+A successful write or trigger also invalidates bytes buffered by a concurrent
+read before they are returned to the application.
+An in-progress write no longer prevents a concurrent read from draining the
+previous response when both ends are sending.
+An immediate reply, including a wildcard Data prefix, is readable as soon as
+the command has been sent. Read timeouts and cancellation remain effective,
+and a failed write does not consume the RMT flag before it is sent.
