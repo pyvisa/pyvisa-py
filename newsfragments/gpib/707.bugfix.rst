@@ -1,0 +1,1 @@
+Fix GPIB pass_control() (wrong board and secondary address arguments, leaked descriptor), report the current CIC state, return a boolean for VI_ATTR_TERMCHAR_EN, and report a missing GPIB board as VI_ERROR_RSRC_NFOUND instead of letting GpibError escape.
