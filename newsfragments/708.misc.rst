@@ -1,0 +1,2 @@
+Moved minimum python to 3.11.
+Updated the PR template to include a check for compliance report changes.
