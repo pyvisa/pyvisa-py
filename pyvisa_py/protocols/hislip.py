@@ -335,6 +335,14 @@ class RxHeader:
 
 
 class InitializeResponse(RxHeader):
+    """
+    Server reply to Initialize, with the negotiated session parameters.
+
+    Attributes: overlap (True if the server uses overlapped mode), version
+    (protocol version, major in the high byte) and session_id (needed to
+    attach the asynchronous channel).
+    """
+
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "InitializeResponse")
         assert self.payload_length == 0
@@ -343,6 +351,13 @@ class InitializeResponse(RxHeader):
 
 
 class AsyncInitializeResponse(RxHeader):
+    """
+    Server reply to AsyncInitialize, confirming the asynchronous channel.
+
+    Attributes: server_capabilities and vendor_id, both as the raw 2 bytes
+    the server sent.
+    """
+
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "AsyncInitializeResponse")
         assert self.control_code == 0
@@ -358,6 +373,13 @@ class AsyncInitializeResponse(RxHeader):
 
 
 class AsyncMaxMsgSizeResponse(RxHeader):
+    """
+    Server reply to AsyncMaxMsgSize.
+
+    Attribute: max_msg_size, the largest message payload in bytes that the
+    server accepts on the synchronous channel.
+    """
+
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "AsyncMaxMsgSizeResponse")
         assert self.control_code == 0
@@ -368,6 +390,12 @@ class AsyncMaxMsgSizeResponse(RxHeader):
 
 
 class AsyncDeviceClearAcknowledge(RxHeader):
+    """
+    Server reply to AsyncDeviceClear: it has started clearing the device.
+
+    Attribute: feature_bitmap, the features the server proposes.
+    """
+
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "AsyncDeviceClearAcknowledge")
         self.feature_bitmap = self.control_code
@@ -376,6 +404,14 @@ class AsyncDeviceClearAcknowledge(RxHeader):
 
 
 class AsyncInterrupted(RxHeader):
+    """
+    Asynchronous-channel notice that the server discarded a response because
+    a new message was sent before the response had been read.
+
+    Attribute: message_id, the MessageID the server reports. Which message it
+    identifies differs between instruments.
+    """
+
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "AsyncInterrupted")
         assert self.control_code == 0
@@ -384,6 +420,14 @@ class AsyncInterrupted(RxHeader):
 
 
 class AsyncLockInfoResponse(RxHeader):
+    """
+    Server reply to AsyncLockInfo: the locks held on the instrument.
+
+    Attributes: exclusive_lock (0 if no client holds an exclusive lock, 1 if
+    one does) and clients_holding_locks (the number of clients holding a
+    lock of either kind).
+    """
+
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "AsyncLockInfoResponse")
         self.exclusive_lock = self.control_code  # 0: no lock, 1: lock granted
@@ -392,6 +436,13 @@ class AsyncLockInfoResponse(RxHeader):
 
 
 class AsyncLockResponse(RxHeader):
+    """
+    Server reply to AsyncLock.
+
+    Attribute: lock_response, one of the LOCKRESPONSE strings ("failure",
+    "success", "success shared" or "error").
+    """
+
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "AsyncLockResponse")
         self.lock_response = LOCKRESPONSE[self.control_code]
@@ -400,6 +451,8 @@ class AsyncLockResponse(RxHeader):
 
 
 class AsyncRemoteLocalResponse(RxHeader):
+    """Server acknowledgement of AsyncRemoteLocalControl; carries no data."""
+
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "AsyncRemoteLocalResponse")
         assert self.control_code == 0
@@ -408,6 +461,12 @@ class AsyncRemoteLocalResponse(RxHeader):
 
 
 class AsyncServiceRequest(RxHeader):
+    """
+    Unsolicited notice that the instrument requests service (an SRQ).
+
+    Attribute: server_status, the instrument's status byte at that moment.
+    """
+
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "AsyncServiceRequest")
         self.server_status = self.control_code
@@ -416,6 +475,12 @@ class AsyncServiceRequest(RxHeader):
 
 
 class AsyncStatusResponse(RxHeader):
+    """
+    Server reply to AsyncStatusQuery.
+
+    Attribute: server_status, the instrument's 8-bit status byte.
+    """
+
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "AsyncStatusResponse")
         self.server_status = self.control_code
@@ -425,6 +490,8 @@ class AsyncStatusResponse(RxHeader):
 
 @dataclass(frozen=True, slots=True)
 class AsyncMessage:
+    """One message received on the asynchronous channel, header fields decoded."""
+
     msg_type: str
     control_code: int
     message_parameter: int
@@ -471,6 +538,7 @@ class AsyncChannel:
             self._thread.start()
 
     def close(self) -> None:
+        """Stop the reader threads, fail any waiting request and close the socket."""
         self._stop.set()
         self._fail_pending(lambda: RuntimeError("async channel closed"), terminal=True)
         self._event_queue.put(None)
@@ -493,6 +561,11 @@ class AsyncChannel:
             pass
 
     def begin_device_clear(self) -> None:
+        """
+        Start discarding service requests: queued ones are dropped and new
+        ones are ignored until end_device_clear(), because a device clear
+        invalidates them.
+        """
         with self._state_lock:
             self._device_clear_in_progress = True
         while True:
@@ -505,6 +578,7 @@ class AsyncChannel:
                 break
 
     def end_device_clear(self) -> None:
+        """Resume delivering service requests after a device clear."""
         with self._state_lock:
             self._device_clear_in_progress = False
 
@@ -516,6 +590,14 @@ class AsyncChannel:
         payload: bytes = b"",
         expected_response: Optional[str] = None,
     ) -> AsyncMessage:
+        """
+        Send a message and wait for the server's reply of type
+        expected_response (required). Safe to call from several threads.
+
+        Raises socket.timeout if no reply arrives within the socket timeout,
+        HiSLIPInterruptedError if the server reports an AsyncInterrupted
+        while waiting, and RuntimeError if the channel fails or is closed.
+        """
         if expected_response is None:
             raise ValueError("expected_response is required for async requests")
 
@@ -729,6 +811,13 @@ class AsyncChannel:
 
 
 class DeviceClearAcknowledge(RxHeader):
+    """
+    Server reply to DeviceClearComplete on the synchronous channel; it ends
+    the device clear.
+
+    Attribute: feature_bitmap, the features both sides will use afterwards.
+    """
+
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "DeviceClearAcknowledge")
         self.feature_bitmap = self.control_code
@@ -737,6 +826,14 @@ class DeviceClearAcknowledge(RxHeader):
 
 
 class Interrupted(RxHeader):
+    """
+    Synchronous-channel notice that the server discarded a response because a
+    new message was sent before the response had been read.
+
+    Attribute: message_id, the MessageID the server reports. Which message it
+    identifies differs between instruments.
+    """
+
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "Interrupted")
         assert self.control_code == 0
@@ -745,6 +842,13 @@ class Interrupted(RxHeader):
 
 
 class Error(RxHeader):
+    """
+    Non-fatal error reported by the server; the session stays usable.
+
+    Attributes: error_code (a description from ERRORMESSAGE) and
+    error_message (the text the server sent).
+    """
+
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "Error")
         self.error_code = ERRORMESSAGE[self.control_code]
@@ -753,6 +857,13 @@ class Error(RxHeader):
 
 
 class FatalError(RxHeader):
+    """
+    Fatal error reported by the server; the session cannot continue.
+
+    Attributes: error_code (a description from FATALERRORMESSAGE) and
+    error_message (the text the server sent).
+    """
+
     def __init__(self, sock: socket.socket) -> None:
         super().__init__(sock, "FatalError")
         self.error_code = FATALERRORMESSAGE[self.control_code]
@@ -842,6 +953,7 @@ class Instrument:
     # ================ #
 
     def close(self) -> None:
+        """Close both channels. The server ends the session when they close."""
         self._async_channel.close()
         self._sync.close()
 
@@ -1079,6 +1191,13 @@ class Instrument:
         return header.msg_type, header.payload_length
 
     def device_clear(self) -> None:
+        """
+        Clear the device: discard pending I/O and resynchronize the session.
+
+        Runs the HiSLIP device clear transaction, which also renegotiates
+        the session features, then restarts message numbering, so I/O can
+        continue as on a new session.
+        """
         self._perform_device_clear()
         # reset messageID and resume normal opreation
         self._message_id = 0xFFFF_FF00
@@ -1191,8 +1310,12 @@ class Instrument:
         sub_address: bytes = b"hislip0",
     ) -> InitializeResponse:
         """
-        perform an Initialize transaction.
-        returns the InitializeResponse header.
+        Open the HiSLIP session on the synchronous channel.
+
+        Offers the protocol version, a vendor id and the sub-address (the
+        "hislipN" part of the resource name). The response carries the
+        session id needed to attach the asynchronous channel, the protocol
+        version the server agreed to, and whether it uses overlapped mode.
         """
         major, minor = version
         header = struct.pack(
@@ -1211,16 +1334,21 @@ class Instrument:
 
     def async_initialize(self, session_id: int) -> AsyncInitializeResponse:
         """
-        perform an AsyncInitialize transaction.
-        returns the AsyncInitializeResponse header.
+        Attach the asynchronous channel to the session opened by initialize().
+
+        session_id is the id from the InitializeResponse. The response tells
+        which vendor id the server reports and its capability flags.
         """
         send_msg(self._async, "AsyncInitialize", 0, session_id)
         return AsyncInitializeResponse(self._async)
 
     def async_maximum_message_size(self, size: int) -> int:
         """
-        perform an AsyncMaxMsgSize transaction.
-        returns the max_msg_size from the AsyncMaxMsgSizeResponse packet.
+        Tell the server the largest message we accept and learn its limit.
+
+        size is the largest message payload, in bytes, we are willing to
+        receive. Returns the largest payload the server accepts, which limits
+        how much one Data message we send may carry.
         """
         # maximum_message_size transaction:
         #     C->S: AsyncMaxMsgSize
@@ -1238,10 +1366,13 @@ class Instrument:
 
     def async_lock_status(self) -> tuple[bool, int]:
         """
-        perform an AsyncLockInfo transaction.
-        returns (exclusive_lock, clients_holding_locks) from the
-        AsyncLockInfoResponse packet: whether an exclusive lock is granted
-        and how many clients hold a lock (exclusive or shared).
+        Ask the server about the locks currently held on the instrument.
+
+        Returns (exclusive_lock, clients_holding_locks). exclusive_lock is
+        True if a client holds an exclusive lock. clients_holding_locks is the
+        number of clients that hold a lock of either kind, so with
+        exclusive_lock False a non-zero count means shared locks are held.
+        Both values describe the whole instrument, not only this session.
         """
         # async_lock_info transaction:
         #     C->S: AsyncLockInfo
@@ -1256,15 +1387,28 @@ class Instrument:
 
     def async_lock_info(self) -> int:
         """
-        perform an AsyncLockInfo transaction.
-        returns the exclusive_lock from the AsyncLockInfoResponse packet.
+        Ask the server whether any client currently holds an exclusive lock.
+
+        Returns 1 if a client (not necessarily this session) holds an
+        exclusive lock on the instrument, otherwise 0. A shared lock does not
+        count, so this is 0 while only shared locks are held. Use
+        async_lock_status() to also learn how many clients hold a lock.
         """
         return int(self.async_lock_status()[0])
 
     def async_lock_request(self, timeout_ms: int, lock_string: str = "") -> str:
         """
-        perform an AsyncLock request transaction.
-        returns the lock_response from the AsyncLockResponse packet.
+        Ask the server for a lock on the instrument.
+
+        An empty lock_string requests an exclusive lock. A non-empty one
+        requests a shared lock identified by that string, which other
+        sessions can join by asking for the same string. timeout_ms is how
+        long the server may wait for the lock to become available; 0 means
+        grant it only if it is available immediately.
+
+        Returns "success" (the lock was granted, exclusive or shared),
+        "failure" (not granted before the timeout) or "error" (a redundant
+        request: this session already holds the lock).
         """
         # async_lock transaction:
         #     C->S: AsyncLock
@@ -1281,8 +1425,11 @@ class Instrument:
 
     def async_lock_release(self) -> str:
         """
-        perform an AsyncLock release transaction.
-        returns the lock_response from the AsyncLockResponse packet.
+        Release the lock this session holds.
+
+        Returns "success" if an exclusive lock was released, "success shared"
+        if a shared lock was released, or "error" if this session holds no
+        lock to release.
         """
         # async_lock transaction:
         #     C->S: AsyncLock
@@ -1298,7 +1445,11 @@ class Instrument:
 
     def async_remote_local_control(self, remotelocalcontrol: str) -> None:
         """
-        perform an AsyncRemoteLocalControl transaction.
+        Change the instrument's remote/local state (front panel control).
+
+        remotelocalcontrol is a key of REMOTELOCALCONTROLCODE, such as
+        "enableRemote" or "justGTL" (go to local). The options mirror the
+        GPIB remote-enable, go-to-local and local-lockout operations.
         """
         # remote_local transaction:
         #     C->S: AsyncRemoteLocalControl
@@ -1313,8 +1464,16 @@ class Instrument:
 
     def async_status_query(self) -> int:
         """
-        perform an AsyncStatusQuery transaction.
-        returns the server_status from the AsyncStatusResponse packet.
+        Read the instrument's status byte over the asynchronous channel.
+
+        Works while a response is still being transferred. Returns the 8-bit
+        status byte, as viReadSTB() does. Querying it also clears the RQS bit,
+        which lets the server send further service requests.
+
+        The request tells the server (the RMT-delivered flag) when we have
+        handed a complete response to the caller since the last such report,
+        so it can tell whether the MAV bit in the status still describes
+        unread data. Each completed response is reported only once.
         """
         # async_status_query transaction:
         #     C->S: AsyncStatusQuery
@@ -1331,8 +1490,12 @@ class Instrument:
 
     def async_device_clear(self) -> int:
         """
-        perform an AsyncDeviceClear transaction.
-        returns the feature_bitmap from the AsyncDeviceClearAcknowledge packet.
+        Start a device clear: ask the server to discard pending I/O.
+
+        This is the first step of the clear. Returns the features the server
+        proposes for the session (such as overlapped mode), as a bitmap. The
+        caller then finishes the clear with device_clear_complete(), passing
+        that bitmap back to accept the server's proposal.
         """
         response = self._async_channel.request(
             "AsyncDeviceClear",
@@ -1344,8 +1507,12 @@ class Instrument:
 
     def device_clear_complete(self, feature_bitmap: int) -> int:
         """
-        perform a DeviceClear transaction.
-        returns the feature_bitmap from the DeviceClearAcknowledge packet.
+        Finish a device clear on the synchronous channel.
+
+        feature_bitmap is the features we ask for, normally the bitmap
+        returned by async_device_clear(). Sends DeviceClearComplete and waits
+        for the server's DeviceClearAcknowledge, which ends the clear.
+        Returns the features that both sides will use from then on.
         """
         final_feature_bitmap = self._receive_device_clear_ack(wait=False)
         send_msg(self._sync, "DeviceClearComplete", feature_bitmap, 0)
@@ -1406,10 +1573,18 @@ class Instrument:
         self._message_id = (self._message_id + 2) & 0xFFFF_FFFF
 
     def fatal_error(self, error: str, error_message: str = "") -> None:
+        """
+        Send the server a FatalError. error is a key of FATALERRORCODE;
+        error_message is optional text, defaulting to the error name.
+        """
         err_msg = (error_message or error).encode()
         send_msg(self._sync, "FatalError", FATALERRORCODE[error], 0, err_msg)
 
     def error(self, error: str, error_message: str = "") -> None:
+        """
+        Send the server an Error. error is a key of ERRORCODE; error_message
+        is optional text, defaulting to the error name.
+        """
         err_msg = (error_message or error).encode()
         send_msg(self._sync, "Error", ERRORCODE[error], 0, err_msg)
 
