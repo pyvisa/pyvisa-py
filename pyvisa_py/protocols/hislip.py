@@ -11,14 +11,14 @@ import struct
 import threading
 import time
 from collections import defaultdict, deque
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable, Deque, Dict, Optional, Tuple
 
 from pyvisa_py.common import LOGGER, BytesBuffer, MutableBytesBuffer, connect_timeout
 
 PORT = 4880
 
-MESSAGETYPE_STR: Dict[int, str] = {
+MESSAGETYPE_STR: dict[int, str] = {
     0: "Initialize",
     1: "InitializeResponse",
     2: "FatalError",
@@ -61,9 +61,9 @@ MESSAGETYPE_STR: Dict[int, str] = {
     # reserved for future use         39-127 inclusive
     # VendorSpecific                  128-255 inclusive
 }
-MESSAGETYPE: Dict[str, int] = {value: key for (key, value) in MESSAGETYPE_STR.items()}
+MESSAGETYPE: dict[str, int] = {value: key for (key, value) in MESSAGETYPE_STR.items()}
 
-FATALERRORMESSAGE: Dict[int, str] = {
+FATALERRORMESSAGE: dict[int, str] = {
     0: "Unidentified error",
     1: "Poorly formed message header",
     2: "Attempt to use connection without both channels established",
@@ -73,11 +73,11 @@ FATALERRORMESSAGE: Dict[int, str] = {
     # 6-127:   reserved for HiSLIP extensions
     # 128-255: device defined errors
 }
-FATALERRORCODE: Dict[str, int] = {
+FATALERRORCODE: dict[str, int] = {
     value: key for (key, value) in FATALERRORMESSAGE.items()
 }
 
-ERRORMESSAGE: Dict[int, str] = {
+ERRORMESSAGE: dict[int, str] = {
     0: "Unidentified error",
     1: "Unrecognized Message Type",
     2: "Unrecognized control code",
@@ -87,25 +87,25 @@ ERRORMESSAGE: Dict[int, str] = {
     # 6-127:   Reserved
     # 128-255: Device defined errors
 }
-ERRORCODE: Dict[str, int] = {value: key for (key, value) in ERRORMESSAGE.items()}
+ERRORCODE: dict[str, int] = {value: key for (key, value) in ERRORMESSAGE.items()}
 
 # VPP-4.3 RULE 3.6.17: access keys are shorter than 256 characters. HiSLIP
 # itself does not state a limit for the lock string; the VISA one is applied.
 MAX_LOCK_STRING_LENGTH = 255
 
-LOCKCONTROLCODE: Dict[str, int] = {
+LOCKCONTROLCODE: dict[str, int] = {
     "release": 0,
     "request": 1,
 }
 
-LOCKRESPONSE: Dict[int, str] = {
+LOCKRESPONSE: dict[int, str] = {
     0: "failure",
     1: "success",  # or "success exclusive"
     2: "success shared",
     3: "error",
 }
 
-REMOTELOCALCONTROLCODE: Dict[str, int] = {
+REMOTELOCALCONTROLCODE: dict[str, int] = {
     "disableRemote": 0,
     "enableRemote": 1,
     "disableAndGTL": 2,
@@ -263,7 +263,7 @@ def send_msg(
     sock: socket.socket,
     msg_type: str,
     control_code: int,
-    message_parameter: Optional[int],
+    message_parameter: int | None,
     payload: BytesBuffer = b"",
 ) -> None:
     """Send a message on sock w/ payload."""
@@ -291,7 +291,7 @@ class RxHeader:
     def __init__(
         self,
         sock: socket.socket,
-        expected_message_type: Optional[str] = None,
+        expected_message_type: str | None = None,
     ) -> None:
         """receive and decode the HiSLIP message header"""
         self.header = receive_exact(sock, HEADER_SIZE)
@@ -501,8 +501,8 @@ class AsyncMessage:
 @dataclass
 class _PendingRequest:
     expected_response: str
-    response: Optional[AsyncMessage] = None
-    error: Optional[Exception] = None
+    response: AsyncMessage | None = None
+    error: Exception | None = None
     done: bool = False
     abandoned: bool = False
 
@@ -513,20 +513,20 @@ class AsyncChannel:
     def __init__(
         self,
         sock: socket.socket,
-        event_callback: Optional[Callable[[int], None]] = None,
-        interrupt_callback: Optional[Callable[[int], None]] = None,
+        event_callback: Callable[[int], None] | None = None,
+        interrupt_callback: Callable[[int], None] | None = None,
     ) -> None:
         self._sock = sock
         self._event_callback = event_callback
         self._interrupt_callback = interrupt_callback
         self._send_lock = threading.Lock()
         self._state_lock = threading.Condition()
-        self._pending_requests: Dict[str, Deque[_PendingRequest]] = defaultdict(deque)
-        self._failure: Optional[Exception] = None
+        self._pending_requests: dict[str, deque[_PendingRequest]] = defaultdict(deque)
+        self._failure: Exception | None = None
         self._device_clear_in_progress = False
         self._stop = threading.Event()
-        self._event_queue: queue.Queue[Optional[int]] = queue.Queue()
-        self._event_thread: Optional[threading.Thread] = None
+        self._event_queue: queue.Queue[int | None] = queue.Queue()
+        self._event_thread: threading.Thread | None = None
         if self._event_callback is not None:
             self._event_thread = threading.Thread(
                 target=self._dispatch_events, daemon=True
@@ -588,7 +588,7 @@ class AsyncChannel:
         control_code: int,
         message_parameter: int,
         payload: bytes = b"",
-        expected_response: Optional[str] = None,
+        expected_response: str | None = None,
     ) -> AsyncMessage:
         """
         Send a message and wait for the server's reply of type
@@ -880,12 +880,12 @@ class Instrument:
     def __init__(
         self,
         ip_addr: str,
-        open_timeout: Optional[float] = None,
-        timeout: Optional[float] = None,
+        open_timeout: float | None = None,
+        timeout: float | None = None,
         port: int = PORT,
         sub_address: str = "hislip0",
-        event_callback: Optional[Callable[[int], None]] = None,
-        interrupt_callback: Optional[Callable[[int], None]] = None,
+        event_callback: Callable[[int], None] | None = None,
+        interrupt_callback: Callable[[int], None] | None = None,
     ) -> None:
         # init transaction:
         #     C->S: Initialize
@@ -938,7 +938,7 @@ class Instrument:
         self.timeout = timeout
         self._rmt = 0
         self._message_id = 0xFFFF_FF00
-        self._last_message_id: Optional[int] = None
+        self._last_message_id: int | None = None
         self._feature_bitmap = 0
         self._msg_type: str = ""
         self._payload_remaining: int = 0
@@ -979,11 +979,11 @@ class Instrument:
         self._max_msg_size = self.async_maximum_message_size(size)
 
     @property
-    def last_message_id(self) -> Optional[int]:
+    def last_message_id(self) -> int | None:
         return self._last_message_id
 
     @last_message_id.setter
-    def last_message_id(self, message_id: Optional[int]) -> None:
+    def last_message_id(self, message_id: int | None) -> None:
         """Re-set last message id and related attributes"""
         self._last_message_id = message_id
         self._rmt = 0
@@ -1063,7 +1063,7 @@ class Instrument:
     def receive(
         self,
         max_len: int = 4096,
-        termination_char: Optional[int] = None,
+        termination_char: int | None = None,
         suppress_end: bool = False,
     ) -> bytes:
         """Receive data on the synchronous channel.
@@ -1156,7 +1156,7 @@ class Instrument:
             with self._receive_state_lock:
                 self._receiving.clear()
 
-    def _next_data_header(self) -> Tuple[str, int]:
+    def _next_data_header(self) -> tuple[str, int]:
         """
         receive the next data header (either Data or DataEnd), check the
         message_id, and return the msg_type and payload_length.
@@ -1528,7 +1528,7 @@ class Instrument:
             self._payload_remaining = 0
             self._msg_type = ""
 
-    def _receive_device_clear_ack(self, wait: bool) -> Optional[int]:
+    def _receive_device_clear_ack(self, wait: bool) -> int | None:
         self._discard_pending_sync_payload()
         while True:
             if not wait and not select.select([self._sync], [], [], 0)[0]:
