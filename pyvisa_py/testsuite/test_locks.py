@@ -160,7 +160,11 @@ def test_hislip_lock_updates_resource_lock_state():
     session = object.__new__(TCPIPInstrHiSLIP)
     session.attrs = {}
     session.interface = MagicMock()
-    session.interface.async_lock_status.side_effect = [(0, 0), (1, 1), (0, 0)]
+    session.interface.async_lock_status.side_effect = [
+        (False, 0),
+        (True, 1),
+        (False, 0),
+    ]
     session.interface.async_lock_request.return_value = "success"
     session.interface.async_lock_release.return_value = "success"
 
@@ -268,10 +272,10 @@ def test_hislip_shared_unlock_accepts_shared_release_response():
 @pytest.mark.parametrize(
     ("exclusive", "clients", "expected"),
     [
-        (0, 0, constants.VI_NO_LOCK),
-        (1, 1, constants.VI_EXCLUSIVE_LOCK),
-        (0, 1, constants.VI_SHARED_LOCK),
-        (0, 3, constants.VI_SHARED_LOCK),
+        (False, 0, constants.VI_NO_LOCK),
+        (True, 1, constants.VI_EXCLUSIVE_LOCK),
+        (False, 1, constants.VI_SHARED_LOCK),
+        (False, 3, constants.VI_SHARED_LOCK),
     ],
 )
 def test_hislip_lock_state_reflects_lock_info(exclusive, clients, expected):

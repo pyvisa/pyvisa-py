@@ -1236,12 +1236,12 @@ class Instrument:
         assert len(response.payload) == 8
         return struct.unpack("!Q", response.payload)[0]
 
-    def async_lock_status(self) -> Tuple[int, int]:
+    def async_lock_status(self) -> tuple[bool, int]:
         """
         perform an AsyncLockInfo transaction.
         returns (exclusive_lock, clients_holding_locks) from the
         AsyncLockInfoResponse packet: whether an exclusive lock is granted
-        (0 or 1) and how many clients hold a lock (exclusive or shared).
+        and how many clients hold a lock (exclusive or shared).
         """
         # async_lock_info transaction:
         #     C->S: AsyncLockInfo
@@ -1252,14 +1252,14 @@ class Instrument:
             0,
             expected_response="AsyncLockInfoResponse",
         )
-        return response.control_code, response.message_parameter
+        return bool(response.control_code), response.message_parameter
 
     def async_lock_info(self) -> int:
         """
         perform an AsyncLockInfo transaction.
         returns the exclusive_lock from the AsyncLockInfoResponse packet.
         """
-        return self.async_lock_status()[0]
+        return int(self.async_lock_status()[0])
 
     def async_lock_request(self, timeout_ms: int, lock_string: str = "") -> str:
         """

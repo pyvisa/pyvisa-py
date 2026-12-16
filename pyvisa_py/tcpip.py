@@ -637,14 +637,11 @@ class TCPIPInstrHiSLIP(Session):
         # for VI_ATTR_RSRC_LOCK_STATE.
         if attribute == constants.VI_ATTR_RSRC_LOCK_STATE:
             exclusive_lock, clients_holding_locks = self.interface.async_lock_status()
-            # exclusive_lock: 0: No exclusive lock granted
-            #                 1: Exclusive lock granted
+            # exclusive_lock: whether an exclusive lock is granted
             # clients_holding_locks: number of clients holding a lock; with no
             # exclusive lock granted these hold shared locks. This is the
             # server-wide state, not necessarily this session's.
-            if exclusive_lock not in (0, 1):
-                raise ValueError(f"Unexpected exclusive_lock value: {exclusive_lock}")
-            if exclusive_lock == 1:
+            if exclusive_lock:
                 return constants.VI_EXCLUSIVE_LOCK, StatusCode.success
             if clients_holding_locks > 0:
                 return constants.VI_SHARED_LOCK, StatusCode.success

@@ -66,7 +66,9 @@ def test_async_lock_status_returns_exclusive_flag_and_client_count():
         "AsyncLockInfoResponse", 0, 2, b""
     )
 
-    assert instrument.async_lock_status() == (0, 2)
+    status = instrument.async_lock_status()
+    assert status == (False, 2)
+    assert status[0] is False
     assert instrument.async_lock_info() == 0
     instrument._async_channel.request.assert_called_with(
         "AsyncLockInfo", 0, 0, expected_response="AsyncLockInfoResponse"
