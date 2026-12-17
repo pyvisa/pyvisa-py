@@ -1,11 +1,18 @@
 """Tests for HiSLIP asynchronous status queries."""
 
+import socket
 import threading
-from unittest.mock import MagicMock
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from pyvisa_py.protocols.hislip import AsyncMessage, Instrument
+from pyvisa_py.protocols.hislip import (
+    AsyncChannel,
+    Instrument,
+    RxHeader,
+    _ChannelSocket,
+    send_msg,
+)
 
 
 @pytest.mark.parametrize(
@@ -20,20 +27,28 @@ def test_status_query_uses_most_recent_message_id(
     last_message_id, next_message_id, expected_message_id
 ):
     instrument = object.__new__(Instrument)
-    instrument._async_channel = MagicMock()
-    instrument._async_channel.request.return_value = AsyncMessage(
-        "AsyncStatusResponse", 0x42, 0, b""
-    )
+    server, client = socket.socketpair()
+    server.settimeout(2)
+    client.settimeout(2)
+    instrument._async = _ChannelSocket(client)
+    instrument._async_channel = AsyncChannel(instrument._async)
     instrument._message_id = next_message_id
     instrument.last_message_id = last_message_id
     instrument._rmt = 1
     instrument._status_query_lock = threading.Lock()
-
-    assert instrument.async_status_query() == 0x42
-
-    instrument._async_channel.request.assert_called_once_with(
-        "AsyncStatusQuery",
-        1,
-        expected_message_id,
-        expected_response="AsyncStatusResponse",
-    )
+    instrument._transaction_lock = threading.Condition()
+    instrument._rmt_in_flight = False
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            query = pool.submit(instrument.async_status_query)
+            header = RxHeader(server)
+            assert (header.msg_type, header.control_code, header.message_parameter) == (
+                "AsyncStatusQuery",
+                1,
+                expected_message_id,
+            )
+            send_msg(server, "AsyncStatusResponse", 0x42, 0)
+            assert query.result(timeout=2) == 0x42
+    finally:
+        instrument._async_channel.close()
+        server.close()
