@@ -1255,6 +1255,25 @@ class Instrument:
                 self._async_interrupted_seen = False
                 self._interrupt_condition.notify_all()
 
+    def _reset_interrupt_state(self) -> None:
+        """Forget one-sided interruption state once a device clear has completed.
+
+        HiSLIP 6.12 client step 4 clears the messages on both channels, so a lone
+        Interrupted or AsyncInterrupted no longer describes anything pending.
+        The abort recovery may have drained the synchronous Interrupted unparsed
+        while the async worker had already recorded AsyncInterrupted; without
+        this reset ``receive()`` would discard every later response waiting for
+        an Interrupted that will never arrive. Call it only after the whole
+        handshake: a compliant server sends AsyncInterrupted before it sees
+        AsyncDeviceClear, so TCP ordering means the async worker has processed
+        it before AsyncDeviceClearAcknowledge, and the synchronous Interrupted
+        precedes DeviceClearAcknowledge.
+        """
+        with self._interrupt_condition:
+            self._sync_interrupted_seen = False
+            self._async_interrupted_seen = False
+            self._interrupt_condition.notify_all()
+
     @property
     def feature_bitmap(self) -> int:
         """int: Final device-clear features (HiSLIP 6.12.1, Table 31), initially zero."""
@@ -1527,6 +1546,7 @@ class Instrument:
             self._perform_device_clear()
             self._message_id = 0xFFFF_FF00
             self.last_message_id = None
+            self._reset_interrupt_state()
 
     def _perform_device_clear(self) -> None:
         self._async_channel.begin_device_clear()
@@ -1621,6 +1641,7 @@ class Instrument:
 
             self._message_id = 0xFFFF_FF00
             self.last_message_id = None
+            self._reset_interrupt_state()
 
     def initialize(
         self,

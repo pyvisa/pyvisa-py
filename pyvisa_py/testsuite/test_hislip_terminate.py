@@ -1612,3 +1612,94 @@ class TestHighlevelTerminate:
 
         result = lib.terminate(999, None, None)
         assert result == StatusCode.error_invalid_object
+
+
+def _bare_instrument(sock):
+    from pyvisa_py.protocols.hislip import Instrument
+
+    inst = object.__new__(Instrument)
+    inst.sync_lock = threading.RLock()
+    inst._sync = sock
+    inst._receiving = threading.Event()
+    inst._receive_state_lock = threading.Lock()
+    inst._msg_type = ""
+    inst._payload_remaining = 0
+    inst._last_message_id = None
+    inst._rmt = 0
+    inst._last_read_rmt = False
+    inst._last_read_termchar = False
+    inst._interrupt_condition = threading.Condition(threading.RLock())
+    inst._async_interrupted_seen = False
+    inst._sync_interrupted_seen = False
+    return inst
+
+
+def test_send_after_abort_is_not_gated_on_a_missing_async_interrupted():
+    """complete_terminate() sees a sync Interrupted but no AsyncInterrupted comes.
+
+    The send gate (HiSLIP 3.1.2 rule 4) used to stay armed after the recovery
+    device clear, so the next send blocked for the whole timeout and failed.
+    """
+    from pyvisa_py.protocols.hislip import RxHeader
+
+    server, client_raw = socket.socketpair()
+    client = CancellableSocket(client_raw)
+    client.settimeout(0.5)
+    server.settimeout(2)
+    inst = _bare_instrument(client)
+    inst._timeout = 0.5
+    inst._max_msg_size = 1 << 20
+    inst._message_id = 0xFFFF_FF00
+    inst._feature_bitmap = 0
+    inst._async_channel = MagicMock()
+
+    def async_device_clear():
+        # The server answers the clear with a synchronous Interrupted only.
+        send_msg(server, "Interrupted", 0, 0xFFFF_FF00, b"")
+        return 0
+
+    inst.async_device_clear = async_device_clear
+    inst.device_clear_complete = lambda feature: 0
+    try:
+        inst.complete_terminate()
+        started = time.monotonic()
+        assert inst.send(b"*IDN?\n") == 6
+        assert time.monotonic() - started < 0.25
+        assert RxHeader(server).msg_type == "DataEnd"
+    finally:
+        client.close()
+        server.close()
+
+
+def test_receive_after_abort_is_not_discarding_for_a_drained_interrupted():
+    """A compliant server sends AsyncInterrupted and Interrupted (HiSLIP 6.11).
+
+    If the abort recovery drains the synchronous Interrupted unread while the
+    async worker already recorded AsyncInterrupted, that half-pair describes
+    messages the device clear (6.12 step 4) has cleared. It must not make the
+    next read discard the new response while waiting for an Interrupted that
+    will never come.
+    """
+    server, client_raw = socket.socketpair()
+    client = CancellableSocket(client_raw)
+    client.settimeout(0.5)
+    server.settimeout(2)
+    inst = _bare_instrument(client)
+    inst._timeout = 0.5
+    inst._message_id = 0xFFFF_FF00
+    inst._feature_bitmap = 0
+    inst._async_channel = MagicMock()
+    inst.async_device_clear = lambda: 0
+    inst.device_clear_complete = lambda feature: 0
+    try:
+        # The async worker saw AsyncInterrupted; the sync Interrupted is still
+        # unread in the socket buffer when the recovery starts.
+        inst._async_interrupted_seen = True
+        send_msg(server, "Interrupted", 0, 0xFFFF_FF00, b"")
+        inst.complete_terminate()
+
+        send_msg(server, "DataEnd", 0, 0xFFFF_FFFF, b"ok")
+        assert inst.receive(2) == b"ok"
+    finally:
+        client.close()
+        server.close()
