@@ -68,7 +68,9 @@ class FakeHiSLIPServer:
 
     def _handle_sync(self, header, payload):
         if header.msg_type == "Initialize":
-            send_msg(self.sync, "InitializeResponse", 0, (0x0100 << 16) | self.SESSION_ID)
+            send_msg(
+                self.sync, "InitializeResponse", 0, (0x0100 << 16) | self.SESSION_ID
+            )
         elif header.msg_type == "DeviceClearComplete":
             send_msg(self.sync, "DeviceClearAcknowledge", header.control_code, 0)
         elif header.msg_type == "DataEnd" and payload == b"Q?\n":
