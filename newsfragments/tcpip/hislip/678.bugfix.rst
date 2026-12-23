@@ -1,1 +1,1 @@
-Correct HiSLIP ordering issues, cross channel and in-session
+Correct HiSLIP ordering issues, cross channel and in-session, plus critical race
