@@ -11,6 +11,34 @@ on:
       - ready_for_review
 
 jobs:
+  label-pre-commit-ci-pr:
+    if: >-
+      ${{
+        github.event.pull_request.user.login == 'pre-commit-ci[bot]' &&
+        (
+          github.event.action == 'opened' ||
+          github.event.action == 'synchronize' ||
+          github.event.action == 'reopened' ||
+          github.event.action == 'ready_for_review'
+        )
+      }}
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Add no-news-required label
+        uses: actions/github-script@v8
+        with:
+          script: |
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.pull_request.number,
+              labels: ['no-news-required'],
+            });
+
   check-news-fragment:
     permissions:
       contents: read

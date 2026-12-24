@@ -44,6 +44,10 @@ Describe the user-facing change and why it is needed.
 - [ ] Chosen fragment type: `feature`, `bugfix`, `doc`, `removal`, or `misc`.
 - [ ] If the PR does not require a changelog entry, add the `no-news-required` label instead of creating a fragment.
 
+## Documentation
+
+- [ ] Adapt faq.rst if it requires major attention, and/or adapt compliance.rst if there are changes in compliance (unless it is a full repair of something that was not mentioned before as non-compliant).
+
 ## Testing
 
 Describe the exact validation you ran for this change.
