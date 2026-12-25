@@ -14,7 +14,10 @@ jobs:
   label-pre-commit-ci-pr:
     if: >-
       ${{
-        github.event.pull_request.user.login == 'pre-commit-ci[bot]' &&
+        (
+          github.event.pull_request.user.login == 'pre-commit-ci[bot]' 
+          || github.event.pull_request.user.login == 'dependabot[bot]'
+        ) &&
         (
           github.event.action == 'opened' ||
           github.event.action == 'synchronize' ||
