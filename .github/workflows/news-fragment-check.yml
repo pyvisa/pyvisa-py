@@ -43,6 +43,8 @@ jobs:
             });
 
   check-news-fragment:
+    needs: label-pre-commit-ci-pr
+    if: ${{ always() && !cancelled() }}
     permissions:
       contents: read
       issues: read
