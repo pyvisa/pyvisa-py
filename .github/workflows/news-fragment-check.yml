@@ -45,17 +45,42 @@ jobs:
   check-news-fragment:
     permissions:
       contents: read
-    if: ${{ !contains(github.event.pull_request.labels.*.name, 'no-news-required') }}
+      issues: read
+      pull-requests: read
     runs-on: ubuntu-latest
     steps:
+      - name: Get current PR labels
+        id: labels
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const { data: labels } =
+              await github.rest.issues.listLabelsOnIssue({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+              });
+
+            core.setOutput(
+              "skip",
+              labels.some(label => label.name === "no-news-required")
+            );
+
       - uses: actions/checkout@v7
+        if: steps.labels.outputs.skip != 'true'
         with:
           fetch-depth: 0
+
       - name: Set up Python
+        if: steps.labels.outputs.skip != 'true'
         uses: actions/setup-python@v7
         with:
           python-version: '3.14'
+
       - name: Install towncrier
+        if: steps.labels.outputs.skip != 'true'
         run: python -m pip install --upgrade pip towncrier
+
       - name: Check for a news fragment
+        if: steps.labels.outputs.skip != 'true'
         run: python -m towncrier check --compare-with origin/${{ github.base_ref }}
