@@ -7,12 +7,18 @@ from unittest.mock import MagicMock
 import pytest
 
 from pyvisa import constants
-from pyvisa_py.protocols.hislip import Instrument, RxHeader, send_msg
+from pyvisa_py.protocols.hislip import (
+    CancellableSocket,
+    Instrument,
+    RxHeader,
+    send_msg,
+)
 from pyvisa_py.tcpip import TCPIPInstrHiSLIP
 
 
 def test_device_clear_discards_pending_messages_and_uses_final_features():
-    server, client = socket.socketpair()
+    server, raw_client = socket.socketpair()
+    client = CancellableSocket(raw_client)
     server.settimeout(1)
     client.settimeout(1)
     try:
@@ -62,7 +68,8 @@ def test_device_clear_discards_pending_messages_and_uses_final_features():
 
 
 def test_device_clear_discards_partially_read_message():
-    server, client = socket.socketpair()
+    server, raw_client = socket.socketpair()
+    client = CancellableSocket(raw_client)
     server.settimeout(1)
     client.settimeout(1)
     try:
@@ -115,7 +122,8 @@ def test_device_clear_discards_partially_read_message():
 @pytest.mark.parametrize("operation", ["send", "trigger"])
 @pytest.mark.parametrize("termination_char", [None, ord("\n")])
 def test_send_and_trigger_discard_partially_read_message(operation, termination_char):
-    server, client = socket.socketpair()
+    server, raw_client = socket.socketpair()
+    client = CancellableSocket(raw_client)
     server.settimeout(1)
     client.settimeout(1)
     try:
@@ -160,7 +168,8 @@ def test_send_and_trigger_discard_partially_read_message(operation, termination_
 
 
 def test_device_clear_does_not_discard_fatal_error():
-    server, client = socket.socketpair()
+    server, raw_client = socket.socketpair()
+    client = CancellableSocket(raw_client)
     server.settimeout(1)
     client.settimeout(1)
     try:

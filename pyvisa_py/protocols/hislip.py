@@ -1491,6 +1491,10 @@ class Instrument:
             finally:
                 with self._receive_state_lock:
                     self._receiving.clear()
+                    # terminate() may have signalled after the last byte was read
+                    # but before this point; that read is complete, so the
+                    # signal must not abort the next operation.
+                    self._sync.drain_cancel()
 
     def _next_data_header(self) -> Tuple[str, int]:
         """Return the next matching Data/DataEnd type and payload length."""

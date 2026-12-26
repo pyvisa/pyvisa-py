@@ -1703,3 +1703,49 @@ def test_receive_after_abort_is_not_discarding_for_a_drained_interrupted():
     finally:
         client.close()
         server.close()
+
+
+class _TerminateAfterFinalBytes(CancellableSocket):
+    """Fire a callback right after the Nth ``recv_into`` returns data.
+
+    Models ``terminate()`` running between the last byte of a response being
+    read and ``receive()`` clearing ``_receiving``.
+    """
+
+    def __init__(self, sock, fire_on_call, callback):
+        super().__init__(sock)
+        self._fire_on_call = fire_on_call
+        self._callback = callback
+        self._calls = 0
+
+    def recv_into(self, buffer, nbytes=0, flags=0):
+        received = super().recv_into(buffer, nbytes, flags)
+        self._calls += 1
+        if self._calls == self._fire_on_call:
+            self._callback()
+        return received
+
+
+def test_terminate_racing_the_end_of_a_read_does_not_abort_the_next_read():
+    """A cancel that arrives as a read completes must not leak into the next one.
+
+    terminate() saw ``_receiving`` set and signalled the wakeup socket, but the
+    read had already received everything it needed, so nothing consumed the
+    signal. It used to stay queued and abort the next, unrelated operation.
+    """
+    server, client_raw = socket.socketpair()
+    holder = []
+    # recv_into call 1 reads the header, call 2 the payload.
+    client = _TerminateAfterFinalBytes(client_raw, 2, lambda: holder[0].terminate())
+    client.settimeout(0.5)
+    inst = _bare_instrument(client)
+    holder.append(inst)
+    try:
+        send_msg(server, "DataEnd", 0, 0xFFFF_FFFF, b"ok")
+        assert inst.receive(2) == b"ok"  # completes normally
+
+        send_msg(server, "DataEnd", 0, 0xFFFF_FFFF, b"k")
+        assert inst.receive(1) == b"k"
+    finally:
+        client.close()
+        server.close()
