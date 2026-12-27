@@ -1,0 +1,3 @@
+Stop serial reads at the highest configured data bit when
+``VI_ATTR_ASRL_END_IN`` is set to ``VI_ASRL_END_LAST_BIT``, so that
+a read does not consume the following message.
