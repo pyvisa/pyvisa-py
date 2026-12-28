@@ -57,3 +57,19 @@ def test_async_control_uses_most_recent_message_id(
         expected_message_id,
         expected_response=expected_response,
     )
+
+
+def test_async_lock_status_returns_exclusive_flag_and_client_count():
+    instrument = object.__new__(Instrument)
+    instrument._async_channel = MagicMock()
+    instrument._async_channel.request.return_value = AsyncMessage(
+        "AsyncLockInfoResponse", 0, 2, b""
+    )
+
+    status = instrument.async_lock_status()
+    assert status == (False, 2)
+    assert status[0] is False
+    assert instrument.async_lock_info() == 0
+    instrument._async_channel.request.assert_called_with(
+        "AsyncLockInfo", 0, 0, expected_response="AsyncLockInfoResponse"
+    )
