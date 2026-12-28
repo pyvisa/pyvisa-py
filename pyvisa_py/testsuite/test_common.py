@@ -45,6 +45,7 @@ def test_create_bitmask(bits, want):
         (b"\xff", 7, False, b"\x3f"),  # 0b1111_1111 --> 0b0011_1111
         (b"\xff", 8, False, b"\x7f"),  # 0b1111_1111 --> 0b0111_1111
         # Always set highest bit *of data_bits* to 1
+        (b"", 8, True, b""),
         (b"\x04", 2, True, b"\x02"),  # 0b0000_0100 --> 0b0000_0010
         (b"\x04", 3, True, b"\x04"),  # 0b0000_0100 --> 0b0000_0100
         (b"\x01", 3, True, b"\x05"),  # 0b0000_0001 --> 0b0000_0101
