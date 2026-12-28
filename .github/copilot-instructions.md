@@ -52,10 +52,8 @@ resource implementations are available.
 - Tests live in `pyvisa_py/testsuite`. PyVISA API-level tests commonly use
   `pyvisa.testsuite.BaseTestCase`; focused protocol tests often use pytest
   functions and mocked low-level interfaces.
-- Use the project's virtual environment from `.venv`. Activate it before
-  running any development commands. If no virtual environment exists, ask 
-  the user to create one, and to install the requirements from `dev-requirements.txt`, 
-  as well as the requirements from `docs/requirements.txt`.
+- It is preferred to use a virtual environment for development. If no virtual environment exists, ask 
+  the user to create one, and in it to install the requirements from `dev-requirements.txt`.
 - Ruff is configured for an 88-character line length, import sorting, and a
   McCabe complexity limit of 20.
 - Do not run ruff as `.venv/bin/ruff` directly; use the virtual environment.
@@ -81,11 +79,8 @@ resource implementations are available.
 
 ## Reference documents
 
-- Unless provided in `references/`, only use the following documents as standards references:
-  - VISA specification: https://www.ivifoundation.org/downloads/VISA/vpp43_2024-01-04.pdf
-  - VXI-11 specification: these documents are provided in `references/` within the project.
-  - HiSLIP specification: https://www.ivifoundation.org/downloads/Protocol%20Specifications/IVI-6.1_HiSLIP-2.0-2020-04-23.pdf
-  - do not use other documents or comments as authoritative standards references.
+- As authoritative standards references, only use the documents that are referred to in the README in the `references/` directory.
+- If the mentioned external documents are already present in the `references/` directory, there is no need to download them again.
 
 ## Ask and plan
 
