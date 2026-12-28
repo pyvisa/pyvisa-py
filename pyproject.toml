@@ -36,6 +36,15 @@
     hislip-discovery = ["zeroconf"]
     vicp             = ["pyvicp", "zeroconf"]
 
+  [dependency-groups]
+    test = ["pytest", "pytest-cov"]
+    docs = ["sphinx>=4", "sphinx-rtd-theme>=1"]
+    lint = ["ruff", "mypy", "pytest"]
+    dev = [
+      { include-group = "test" },
+      { include-group = "docs" },
+      { include-group = "lint" },
+    ]
 
   [project.urls]
     homepage      = "https://github.com/pyvisa/pyvisa-py"
