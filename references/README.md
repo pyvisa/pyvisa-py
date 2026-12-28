@@ -2,8 +2,13 @@
 
 This directory holds any reference documentation that is needed for this project.
 
-The [HiSLIP](https://www.ivifoundation.org/downloads/Protocol%20Specifications/IVI-6.1_HiSLIP-2.0-2020-04-23.pdf) and [VISA](https://www.ivifoundation.org/downloads/VISA/vpp43_2024-01-04.pdf) reference documentation can be found by clicking on the provided links, which will bring you to their official websites. However, if you want, you can safely 
-download them to this directory, as they are mentioned in `.gitignore`.
+The reference documentation can be found by clicking on the following links, which will bring you to their official websites:
+
+- [VISA](https://www.ivifoundation.org/downloads/VISA/vpp43_2024-01-04.pdf)
+- [HiSLIP](https://www.ivifoundation.org/downloads/Protocol%20Specifications/IVI-6.1_HiSLIP-2.0-2020-04-23.pdf)
+- [USBTMC](https://www.usb.org/sites/default/files/USBTMC_1_006a.zip) (which holds `USBTMC_1_00.pdf` and `USBTMC_usb488_subclass_1_00.pdf`)
+
+If you want, you can safely download these documents to this directory, as they are mentioned in `.gitignore`.
 
 # About VXI-11
 
