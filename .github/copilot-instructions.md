@@ -74,7 +74,7 @@ resource implementations are available.
 ## Comment guidelines
 
 - Comment the reasoning behind non-obvious design decisions and implementation choices.
-- Comment all public functions, classes, and modules with docstrings explaining their purpose, parameters, return values, and any exceptions raised.
+- Comment all public functions, classes, and modules with docstrings explaining their purpose, parameters, return values, and any exceptions raised. Use the Numpy docstring style.
 - Use type hints for function parameters and return values to improve code readability and facilitate static analysis.
 - In the comments, when applicable, note the references to the relevant rules, recommendations, permissions and observations, as defined in the reference documents.
 - Remove or adapt existing comments only if there is a high confidence that they are untrue or redundant.
