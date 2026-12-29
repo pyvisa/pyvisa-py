@@ -27,7 +27,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r docs/requirements.txt
+          pip install --group docs
           pip install git+https://github.com/pyvisa/pyvisa.git
       - name: Install project
         run: |

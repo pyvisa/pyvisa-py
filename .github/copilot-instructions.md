@@ -52,8 +52,9 @@ resource implementations are available.
 - Tests live in `pyvisa_py/testsuite`. PyVISA API-level tests commonly use
   `pyvisa.testsuite.BaseTestCase`; focused protocol tests often use pytest
   functions and mocked low-level interfaces.
-- It is preferred to use a virtual environment for development. If no virtual environment exists, ask 
-  the user to create one, and in it to install the requirements from `dev-requirements.txt`.
+- It is preferred to use a virtual environment for development. If no virtual environment exists, ask
+  the user to create one, and in it to install the development dependencies with
+  `python -m pip install --group dev`.
 - Ruff is configured for an 88-character line length, import sorting, and a
   McCabe complexity limit of 20.
 - Do not run ruff as `.venv/bin/ruff` directly; use the virtual environment.

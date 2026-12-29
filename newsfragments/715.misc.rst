@@ -1,0 +1,2 @@
+Migrated development and documentation dependencies from separate requirement
+files to dependency groups in ``pyproject.toml``.
