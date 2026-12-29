@@ -89,6 +89,34 @@ class TestSerial(BaseTestCase):
         finally:
             rm.close()
 
+    @pytest.mark.parametrize("data_bits", [5, 6, 7, 8])
+    def test_last_bit_termination(self, data_bits):
+        """A read must stop at the first marked byte, leaving the next message."""
+        session = SerialSession(0, "ASRLloop://::INSTR")
+        try:
+            attr = constants.ResourceAttribute
+            session.set_attribute(attr.asrl_data_bits, data_bits)
+            session.set_attribute(
+                attr.asrl_end_in, constants.SerialTermination.last_bit
+            )
+            session.set_attribute(
+                attr.asrl_end_out, constants.SerialTermination.last_bit
+            )
+            session.write(b"\x01\x02")
+            session.write(b"\x03\x04")
+
+            marker = 1 << (data_bits - 1)
+            assert session.read(4) == (
+                bytes([1, 2 | marker]),
+                constants.StatusCode.success,
+            )
+            assert session.read(2) == (
+                bytes([3, 4 | marker]),
+                constants.StatusCode.success,
+            )
+        finally:
+            session.close()
+
     def test_serial(self):
         """Test loop://"""
         msg = b"Test01234567890"

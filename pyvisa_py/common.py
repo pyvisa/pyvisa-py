@@ -160,6 +160,8 @@ def iter_bytes(
             for d in data:
                 yield bytes([d & mask])
         elif bool(send_end) is True:
+            if not data:
+                return  # No final byte to mark.
             # apply the mask and set highest bits to 0
             # This is effectively the same has reducing the mask by 1 bit.
             mask = _create_bitmask(data_bits - 1)

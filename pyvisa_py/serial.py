@@ -137,7 +137,7 @@ class SerialSession(Session):
             checker = lambda current: False  # noqa: E731
 
         elif end_in == SerialTermination.last_bit:
-            mask = 2**self.interface.bytesize
+            mask = 1 << (self.interface.bytesize - 1)
             checker = lambda current: bool(current[-1] & mask)  # noqa: E731
 
         elif end_in == SerialTermination.termination_char:
