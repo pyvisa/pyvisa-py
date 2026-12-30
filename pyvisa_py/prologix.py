@@ -316,6 +316,11 @@ class PrologixInstrSession(Session):
         if self.interface is None or self.interface.interface is None:
             raise errors.InvalidSession()
 
+        if not data:
+            # Nothing to send: do not touch the interface, whose write
+            # would discard pending read data and re-arm "++read".
+            return 0, StatusCode.success
+
         # if the calling function has appended a newline to the data,
         # we don't want it to be escaped.  remove it from the data
         # and stash it away so we can append it after all the escapes
@@ -332,15 +337,50 @@ class PrologixInstrSession(Session):
         else:
             last_byte = b""
 
+        # How many wire bytes each byte of the caller's buffer becomes:
+        # escaped characters take two, everything else (including the
+        # stashed terminator) takes one.  This lets the interface's
+        # wire-byte count be reported back in caller bytes below.
+        wire_lengths = [2 if byte in b"\033\n\r+" else 1 for byte in data]
+        wire_lengths += [1] * len(last_byte)
+
         # escape the "special" characters
         data = data.replace(b"\033", b"\033\033")
         data = data.replace(b"\n", b"\033\n")
         data = data.replace(b"\r", b"\033\r")
         data = data.replace(b"+", b"\033+")
 
+        payload = data + last_byte
         with self.interface.intfc_lock:
             self.interface.gpib_addr = self.gpib_addr
-            return self.interface.write(data + last_byte)
+            # Write the whole payload, like the TCP (sendall) and serial
+            # (blocking) interface writes do: stopping inside an escape
+            # sequence would leave a dangling escape byte on the wire
+            # that a caller retrying the unreported bytes would corrupt.
+            written = 0
+            status = StatusCode.success
+            while written < len(payload):
+                count, status = self.interface.write(payload[written:])
+                if count <= 0:
+                    if status == StatusCode.success:
+                        # No progress on an incomplete payload is not a
+                        # successful write, whatever the interface said.
+                        status = StatusCode.error_io
+                    break
+                written += count
+                if status != StatusCode.success:
+                    break
+
+        # Only count caller bytes whose wire bytes were fully written;
+        # a partial write stopping inside an escape sequence does not
+        # count the byte being escaped.
+        count = 0
+        for wire_length in wire_lengths:
+            if written < wire_length:
+                break
+            written -= wire_length
+            count += 1
+        return count, status
 
     def flush(self, mask: BufferOperation) -> StatusCode:
         if self.interface is None or self.interface.interface is None:
