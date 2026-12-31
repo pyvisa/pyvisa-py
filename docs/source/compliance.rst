@@ -272,7 +272,7 @@ VICP attributes are also not standardised.
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 | **Used by:** ASRL INSTR
 | **Access:** RO
-| **Coverage:** Missing
+| **Coverage:** Full
 
 ``VI_ATTR_ASRL_DSR_STATE``
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -284,7 +284,7 @@ VICP attributes are also not standardised.
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 | **Used by:** ASRL INSTR
 | **Access:** R/W
-| **Coverage:** Missing
+| **Coverage:** Full
 
 ``VI_ATTR_ASRL_END_IN``
 ^^^^^^^^^^^^^^^^^^^^^^^
@@ -320,13 +320,13 @@ VICP attributes are also not standardised.
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 | **Used by:** ASRL INSTR
 | **Access:** RO
-| **Coverage:** Missing
+| **Coverage:** Full
 
 ``VI_ATTR_ASRL_RTS_STATE``
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 | **Used by:** ASRL INSTR
 | **Access:** R/W
-| **Coverage:** Missing
+| **Coverage:** Full
 
 ``VI_ATTR_ASRL_STOP_BITS``
 ^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -6,6 +6,8 @@
 
 """
 
+import os
+import sys
 from unittest.mock import MagicMock
 
 import pytest
@@ -167,3 +169,83 @@ class TestSerial(BaseTestCase):
             session.write.assert_not_called()
         else:
             session.write.assert_called_once_with(expected_command)
+
+    @pytest.mark.parametrize(
+        "output, input_",
+        [("asrl_rts_state", "asrl_cts_state"), ("asrl_dtr_state", "asrl_dsr_state")],
+    )
+    def test_control_lines(self, output, input_):
+        """Set RTS and DTR, which loop:// connects to CTS and DSR."""
+        output = getattr(constants.ResourceAttribute, output)
+        input_ = getattr(constants.ResourceAttribute, input_)
+        session = SerialSession(0, "ASRLloop://::INSTR")
+        try:
+            for state in (
+                constants.LineState.unasserted,
+                constants.LineState.asserted,
+                0,
+                1,
+            ):
+                assert (
+                    session.set_attribute(output, state) == constants.StatusCode.success
+                )
+                expected = (constants.LineState(state), constants.StatusCode.success)
+                assert session.get_attribute(output) == expected
+                assert session.get_attribute(input_) == expected
+
+            assert (
+                session.set_attribute(output, constants.LineState.unknown)
+                == constants.StatusCode.error_nonsupported_attribute_state
+            )
+            assert session.get_attribute(output)[0] == constants.LineState.asserted
+        finally:
+            session.close()
+
+    @pytest.mark.parametrize(
+        "attribute, line", [("asrl_dcd_state", "cd"), ("asrl_ri_state", "ri")]
+    )
+    @pytest.mark.parametrize("state", [True, False])
+    def test_input_lines(self, monkeypatch, attribute, line, state):
+        """Read the DCD and RI lines."""
+        session = SerialSession(0, "ASRLloop://::INSTR")
+        monkeypatch.setattr(type(session.interface), line, state)
+        try:
+            assert session.get_attribute(
+                getattr(constants.ResourceAttribute, attribute)
+            ) == (constants.LineState(int(state)), constants.StatusCode.success)
+        finally:
+            session.close()
+
+    def test_rts_with_hardware_flow_control(self):
+        """The flow control drives RTS, changes of the attribute are ignored."""
+        attr = constants.ResourceAttribute
+        session = SerialSession(0, "ASRLloop://::INSTR")
+        try:
+            session.set_attribute(attr.asrl_flow_control, constants.ControlFlow.rts_cts)
+            status = session.set_attribute(
+                attr.asrl_rts_state, constants.LineState.unasserted
+            )
+            assert status == constants.StatusCode.success
+            assert session.get_attribute(attr.asrl_rts_state) == (
+                constants.LineState.asserted,
+                constants.StatusCode.success,
+            )
+        finally:
+            session.close()
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="Needs Linux pseudo terminals")
+    @pytest.mark.parametrize("attribute", ["cts", "dcd", "dsr", "ri"])
+    def test_port_without_control_lines(self, attribute):
+        """A pseudo terminal has no control lines."""
+        controller, device = os.openpty()
+        try:
+            session = SerialSession(0, f"ASRL{os.ttyname(device)}::INSTR")
+            try:
+                assert session.get_attribute(
+                    getattr(constants.ResourceAttribute, f"asrl_{attribute}_state")
+                ) == (0, constants.StatusCode.error_nonsupported_attribute)
+            finally:
+                session.close()
+        finally:
+            os.close(controller)
+            os.close(device)

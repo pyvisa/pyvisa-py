@@ -7,8 +7,9 @@
 
 """
 
+import errno
 import sys
-from typing import Any, List, Tuple
+from typing import Any, List, Tuple, Union
 
 from pyvisa import attributes, constants, rname
 from pyvisa.constants import (
@@ -34,6 +35,10 @@ except ImportError as e:
     raise
 
 IS_WIN = sys.platform == "win32"
+
+#: Errors for ports without control lines, for example pseudo terminals. PySerial
+#: ignores the same ones when it sets DTR and RTS on opening a port.
+NO_CONTROL_LINES_ERRNOS = (errno.EINVAL, errno.ENOTTY)
 
 
 def to_state(boolean_input: bool) -> constants.LineState:
@@ -319,6 +324,30 @@ class SerialSession(Session):
         _n, status = self.write(b"*TRG\n")
         return status
 
+    def _get_line_state(
+        self, line: str
+    ) -> Tuple[Union[constants.LineState, int], StatusCode]:
+        """Get the state of a control line from the PySerial property of that name."""
+        try:
+            return to_state(getattr(self.interface, line)), StatusCode.success
+        except OSError as e:
+            if e.errno in NO_CONTROL_LINES_ERRNOS:
+                return 0, StatusCode.error_nonsupported_attribute
+            raise
+
+    def _set_line_state(self, line: str, state: int) -> StatusCode:
+        """Set the state of an output line through the PySerial property of that name."""
+        if state not in (constants.LineState.asserted, constants.LineState.unasserted):
+            return StatusCode.error_nonsupported_attribute_state
+
+        try:
+            setattr(self.interface, line, state == constants.LineState.asserted)
+        except OSError as e:
+            if e.errno in NO_CONTROL_LINES_ERRNOS:
+                return StatusCode.error_nonsupported_attribute
+            raise
+        return StatusCode.success
+
     def _get_attribute(  # noqa: C901
         self, attribute: constants.ResourceAttribute
     ) -> Tuple[Any, StatusCode]:
@@ -358,22 +387,22 @@ class SerialSession(Session):
             raise NotImplementedError
 
         elif attribute == constants.VI_ATTR_ASRL_CTS_STATE:
-            return to_state(self.interface.getCTS()), StatusCode.success
+            return self._get_line_state("cts")
 
         elif attribute == constants.VI_ATTR_ASRL_DATA_BITS:
             return self.interface.bytesize, StatusCode.success
 
         elif attribute == constants.VI_ATTR_ASRL_DCD_STATE:
-            raise NotImplementedError
+            return self._get_line_state("cd")
 
         elif attribute == constants.VI_ATTR_ASRL_DISCARD_NULL:
             raise NotImplementedError
 
         elif attribute == constants.VI_ATTR_ASRL_DSR_STATE:
-            return to_state(self.interface.getDSR()), StatusCode.success
+            return self._get_line_state("dsr")
 
         elif attribute == constants.VI_ATTR_ASRL_DTR_STATE:
-            raise NotImplementedError
+            return self._get_line_state("dtr")
 
         elif attribute == constants.VI_ATTR_ASRL_FLOW_CNTRL:
             return (
@@ -401,10 +430,10 @@ class SerialSession(Session):
             raise Exception("Unknown parity value: %r" % parity)
 
         elif attribute == constants.VI_ATTR_ASRL_RI_STATE:
-            raise NotImplementedError
+            return self._get_line_state("ri")
 
         elif attribute == constants.VI_ATTR_ASRL_RTS_STATE:
-            raise NotImplementedError
+            return self._get_line_state("rts")
 
         elif attribute == constants.VI_ATTR_ASRL_STOP_BITS:
             bits = self.interface.stopbits
@@ -475,7 +504,7 @@ class SerialSession(Session):
             raise NotImplementedError
 
         elif attribute == constants.VI_ATTR_ASRL_DTR_STATE:
-            raise NotImplementedError
+            return self._set_line_state("dtr", attribute_state)
 
         elif attribute == constants.VI_ATTR_ASRL_FLOW_CNTRL:
             if not isinstance(attribute_state, int):
@@ -525,7 +554,11 @@ class SerialSession(Session):
             raise NotImplementedError
 
         elif attribute == constants.VI_ATTR_ASRL_RTS_STATE:
-            raise NotImplementedError
+            if self.interface.rtscts:
+                # The hardware flow control drives the line. The attribute is
+                # ignored when changed, but can still be read.
+                return StatusCode.success
+            return self._set_line_state("rts", attribute_state)
 
         elif attribute == constants.VI_ATTR_ASRL_STOP_BITS:
             if attribute_state == constants.StopBits.one:
