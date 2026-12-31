@@ -1918,36 +1918,40 @@ class TCPIPSocketSession(Session):
         """
         chunk_size = 4096
 
-        num = sz = len(data)
-
         offset = 0
 
-        while num > 0:
-            block = data[offset : min(offset + chunk_size, sz)]
-
-            try:
-                # use select to wait for write ready
-                select.select([], [self.interface], [])
-                size = self.interface.send(block)
-            except socket.timeout:
-                return offset, StatusCode.error_io
-
-            if size < len(block):
-                return offset, StatusCode.error_io
-
-            offset += size
-            num -= size
+        # The timeout applies to the time without progress, so that a large
+        # transfer to a slow device can take longer.
+        self.interface.settimeout(self.timeout)
+        try:
+            while offset < len(data):
+                offset += self.interface.send(data[offset : offset + chunk_size])
+        except (socket.timeout, BlockingIOError):
+            return offset, StatusCode.error_timeout
+        except OSError as e:
+            LOGGER.debug("Write failed, the connection is lost: %s", e)
+            return offset, StatusCode.error_connection_lost
+        finally:
+            self.interface.setblocking(True)
 
         return offset, StatusCode.success
 
-    def _clear_buff(self) -> None:
+    def _clear_buff(self) -> StatusCode:
         # used by flush and clear operations
         self._pending_buffer.clear()
         while True:
             r, _w, _x = select.select([self.interface], [], [], 0.1)
             if not r:
-                break
-            r[0].recv(4096)
+                return StatusCode.success
+            try:
+                data = self.interface.recv(4096)
+            except OSError as e:
+                LOGGER.debug("Clear failed, the connection is lost: %s", e)
+                return StatusCode.error_connection_lost
+            if not data:
+                # The peer closed the connection. The socket stays readable
+                # from now on and only returns empty data.
+                return StatusCode.error_connection_lost
 
     def clear(self) -> StatusCode:
         """Clears a device.
@@ -1955,7 +1959,9 @@ class TCPIPSocketSession(Session):
         Corresponds to viClear function of the VISA library.
 
         """
-        self._clear_buff()
+        status = self._clear_buff()
+        if status != StatusCode.success:
+            return status
 
         # Send the *CLS command to clear the device if using the 488.2 STRS protocol
         # VPP-4.3 Permission 6.14
@@ -1978,8 +1984,9 @@ class TCPIPSocketSession(Session):
         constants.StatusCode
             Return value of the library call.
         """
+        status = StatusCode.success
         if mask & BufferOperation.discard_read_buffer:
-            self._clear_buff()
+            status = self._clear_buff()
         if (
             mask & BufferOperation.discard_read_buffer_no_io
             or mask & BufferOperation.discard_receive_buffer
@@ -1994,7 +2001,7 @@ class TCPIPSocketSession(Session):
         ):
             pass
 
-        return StatusCode.success
+        return status
 
     def read_stb(self) -> Tuple[int, StatusCode]:
         """Reads a status byte of the service request.
