@@ -12,7 +12,7 @@ import threading
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
-from typing import Callable, Deque, Dict, Optional, Tuple
+from typing import Callable, Deque, Dict, Iterator, Optional, TypeVar
 
 from pyvisa_py.common import LOGGER, BytesBuffer, MutableBytesBuffer, connect_timeout
 
@@ -134,7 +134,110 @@ class HiSLIPInterruptedError(Exception):
         super().__init__(f"HiSLIP I/O terminated (message_id={message_id:#x})")
 
 
-class CancellableSocket(socket.socket):
+class _RmtInFlight(Exception):
+    """A partially sent frame holds RMT; no bytes of the status query were sent."""
+
+
+_IOResult = TypeVar("_IOResult", bytes, int)
+
+
+class _ChannelSocket(socket.socket):
+    """Connected socket with nonblocking writes and a configurable I/O timeout."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self._io_timeout = sock.gettimeout()
+        super().__init__(sock.family, sock.type, sock.proto, fileno=sock.detach())
+        super().setblocking(False)
+
+    def settimeout(self, value: Optional[float]) -> None:
+        if value is not None and value < 0:
+            raise ValueError("Timeout value out of range")
+        self._io_timeout = value
+
+    def gettimeout(self) -> Optional[float]:
+        return self._io_timeout
+
+    def setblocking(self, flag: bool) -> None:
+        self.settimeout(None if flag else 0)
+
+    def getblocking(self) -> bool:
+        return self._io_timeout != 0
+
+    def _wait_readable(self, timeout: Optional[float]) -> None:
+        if timeout != 0 and not select.select([self], [], [], timeout)[0]:
+            raise socket.timeout("timed out")
+
+    def _wait_writable(self, timeout: Optional[float]) -> None:
+        if timeout != 0 and not select.select([], [self], [], timeout)[1]:
+            raise socket.timeout("timed out")
+
+    def _ready_io(
+        self, wait: Callable[[Optional[float]], None], io: Callable[[], _IOResult]
+    ) -> _IOResult:
+        timeout = self.gettimeout()
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            wait(timeout)
+            try:
+                return io()
+            except BlockingIOError:
+                if timeout == 0:
+                    raise
+            # Readiness is advisory; another thread can also consume it.
+            if deadline is not None:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    raise socket.timeout("timed out")
+
+    def recv_into(self, buffer, nbytes: int = 0, flags: int = 0) -> int:
+        recv = super().recv_into
+        return self._ready_io(self._wait_readable, lambda: recv(buffer, nbytes, flags))
+
+    def recv(self, bufsize: int, flags: int = 0) -> bytes:
+        recv = super().recv
+        if bufsize <= 0:
+            return recv(bufsize, flags)
+        return self._ready_io(self._wait_readable, lambda: recv(bufsize, flags))
+
+    def write_all(self, size: int, write: Callable[[int], int]) -> None:
+        timeout = self.gettimeout()
+        deadline = None if timeout is None else time.monotonic() + timeout
+        offset = 0
+        while offset < size:
+            try:
+                n = write(offset)
+            except BlockingIOError:
+                if timeout == 0:
+                    raise
+            else:
+                if not n:
+                    raise RuntimeError("Connection was dropped by server.")
+                offset += n
+                if offset == size:
+                    return
+                if timeout == 0:
+                    continue
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                raise socket.timeout("timed out")
+            self._wait_writable(remaining)
+
+    def sendall(self, data, flags: int = 0) -> None:
+        with memoryview(data).cast("B") as view:
+            self.write_all(
+                len(view), lambda offset: self.send_nowait(view[offset:], flags)
+            )
+
+    def send_nowait(self, data: BytesBuffer, flags: int = 0) -> int:
+        return super().send(data, flags)
+
+    def send(self, data, flags: int = 0) -> int:
+        return self._ready_io(
+            self._wait_writable, lambda: self.send_nowait(data, flags)
+        )
+
+
+class CancellableSocket(_ChannelSocket):
     """Socket subclass that supports cross-thread cancellation via select().
 
     Takes ownership of an existing socket's file descriptor and interposes
@@ -146,36 +249,27 @@ class CancellableSocket(socket.socket):
     """
 
     def __init__(self, sock: socket.socket) -> None:
-        # Transfer the file descriptor from the original socket.  Socket
-        # options (TCP_NODELAY, SO_KEEPALIVE, etc.) are properties of the
-        # kernel fd and are preserved across detach/re-attach.  Only
-        # Python-level state (timeout) needs explicit transfer.
-        family, type_, proto = sock.family, sock.type, sock.proto
-        timeout = sock.gettimeout()
-        fd = sock.detach()
-        super().__init__(family=family, type=type_, proto=proto, fileno=fd)
-        self.settimeout(timeout)
+        super().__init__(sock)
         self._cancel_r, self._cancel_w = socket.socketpair()
         self._cancel_r.setblocking(False)
         self._cancel_w.setblocking(False)
         self._cancel_enabled = True
 
-    def recv_into(self, buffer, nbytes: int = 0, flags: int = 0) -> int:
-        """Cancellable recv_into using select().
-
-        Blocks until data is available on the underlying socket OR the cancel
-        pipe is signalled.  Honours the socket's timeout.
-        """
+    def _wait_cancellable(self, timeout: Optional[float]) -> None:
         if not self._cancel_enabled:
-            return super().recv_into(buffer, nbytes, flags)
-        timeout = self.gettimeout()
+            return super()._wait_readable(timeout)
         readable, _, _ = select.select([self, self._cancel_r], [], [], timeout)
         if not readable:
             raise socket.timeout("timed out")
         if self._cancel_r in readable:
             self.drain_cancel()
             raise HiSLIPInterruptedError(0)
-        return super().recv_into(buffer, nbytes, flags)
+
+    def recv_into(self, buffer, nbytes: int = 0, flags: int = 0) -> int:
+        return self._ready_io(
+            self._wait_cancellable,
+            lambda: socket.socket.recv_into(self, buffer, nbytes, flags),
+        )
 
     def cancel(self) -> None:
         """Signal cancellation — unblocks any pending recv_into()."""
@@ -202,23 +296,20 @@ class CancellableSocket(socket.socket):
 
 
 def receive_flush(sock: socket.socket, recv_len: int) -> None:
-    """
-    receive exactly 'recv_len' bytes from 'sock'.
-    no explicit timeout is specified, since it is assumed
-    that a call to select indicated that data is available.
-    received data is thrown away and nothing is returned
-    """
-    # limit the size of the recv_buffer to something moderate
-    # in order to limit the impact on virtual memory
-    recv_buffer = bytearray(min(1 << 20, recv_len))
-    bytes_recvd = 0
+    """Discard exactly recv_len bytes from the socket."""
+    for _ in _discard_chunks(sock, recv_len):
+        pass
 
-    while bytes_recvd < recv_len:
-        request_size = min(len(recv_buffer), recv_len - bytes_recvd)
-        data_len = sock.recv_into(recv_buffer, request_size)
+
+def _discard_chunks(sock: socket.socket, recv_len: int) -> Iterator[int]:
+    """Yield the number of bytes discarded by each successful socket read."""
+    recv_buffer = bytearray(min(1 << 20, recv_len))
+    while recv_len:
+        data_len = sock.recv_into(recv_buffer, min(len(recv_buffer), recv_len))
         if data_len == 0:
             raise RuntimeError("Connection was dropped by server.")
-        bytes_recvd += data_len
+        recv_len -= data_len
+        yield data_len
 
 
 def receive_exact(sock: socket.socket, recv_len: int) -> bytearray:
@@ -261,6 +352,8 @@ def send_msg(
     control_code: int,
     message_parameter: Optional[int],
     payload: BytesBuffer = b"",
+    *,
+    write_frame: Optional[Callable[[bytearray], None]] = None,
 ) -> None:
     """Send a message on sock w/ payload."""
     msg = bytearray(
@@ -275,7 +368,10 @@ def send_msg(
     )
     # txdecode(msg, payload)  # uncomment for debugging
     msg.extend(payload)
-    sock.sendall(msg)
+    if write_frame is None:
+        sock.sendall(msg)
+    else:
+        write_frame(msg)
 
 
 class RxHeader:
@@ -511,6 +607,8 @@ class AsyncChannel:
         message_parameter: int,
         payload: bytes = b"",
         expected_response: Optional[str] = None,
+        *,
+        write_frame: Optional[Callable[[bytearray], None]] = None,
     ) -> AsyncMessage:
         if expected_response is None:
             raise ValueError("expected_response is required for async requests")
@@ -533,7 +631,13 @@ class AsyncChannel:
                         control_code,
                         message_parameter,
                         payload,
+                        write_frame=write_frame,
                     )
+                except _RmtInFlight:
+                    with self._state_lock:
+                        if not pending.done:
+                            self._pending_requests[expected_response].remove(pending)
+                    raise
                 except Exception:
                     self._fail_pending(
                         lambda: RuntimeError("async channel send failed"),
@@ -801,10 +905,11 @@ class Instrument:
         self._sync.settimeout(timeout)
 
         # open the asynchronous socket and send an initialize packet
-        self._async = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._async.settimeout(connecting)
-        self._async.connect((ip_addr, port))
-        self._async.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        raw_async = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        raw_async.settimeout(connecting)
+        raw_async.connect((ip_addr, port))
+        raw_async.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self._async = _ChannelSocket(raw_async)
         self._async_init = self.async_initialize(session_id=init.session_id)
         # We set the user timeout once we managed to initialize the connection.
         self._async.settimeout(timeout)
@@ -831,6 +936,10 @@ class Instrument:
         self._last_read_termchar = False
         self._receiving = threading.Event()
         self._receive_state_lock = threading.Lock()
+        self._transaction_lock = threading.Condition()
+        self._rmt_in_flight = False
+        self._sync_send_lock = threading.Lock()
+        self._read_invalidated = False
         self._status_query_lock = threading.Lock()
 
     # ================ #
@@ -868,13 +977,17 @@ class Instrument:
 
     @last_message_id.setter
     def last_message_id(self, message_id: Optional[int]) -> None:
-        """Re-set last message id and related attributes"""
+        """Invalidate the previous response after a successful send or reset."""
         self._last_message_id = message_id
-        self._rmt = 0
-        self._payload_remaining = 0
+        # After a send, the unread tail is stale but still on the wire.
+        # Keep its length so the next read can skip to the next header.
+        if message_id is None:
+            self._rmt = 0
+            self._payload_remaining = 0
+            self._last_read_rmt = False
+            self._last_read_termchar = False
         self._msg_type = ""
-        self._last_read_rmt = False
-        self._last_read_termchar = False
+        self._read_invalidated = True
 
     def _message_id_for_async_request(self) -> int:
         message_id = self.last_message_id
@@ -956,112 +1069,101 @@ class Instrument:
         an unsuppressed DataEnd message.
         """
 
-        # receive data, terminating after len(recv_buffer) bytes or
-        # after receiving a DataEnd message.
-        #
-        # note the use of receive_exact_into (which calls socket.recv_into),
-        # avoiding unnecessary copies.
-        #
         with self._receive_state_lock:
             self._receiving.set()
         try:
-            # This is the result of this VISA read call. The call may span
-            # multiple counted HiSLIP Data payloads, but must stop at max_len or an enabled termination character.
-
-            # This is the receive buffer that will accumulate the incoming data.
             recv_buffer = bytearray()
-
             term_byte = (
                 bytes((termination_char,)) if termination_char is not None else None
             )
-            self._last_read_rmt = False
-            self._last_read_termchar = False
+            saw_end = False
+            with self._transaction_lock:
+                self._last_read_rmt = self._last_read_termchar = False
+                self._read_invalidated = False
+            if max_len <= 0:
+                return b""
 
-            while len(recv_buffer) < max_len:
-                if self._payload_remaining <= 0:
-                    if self._msg_type == "DataEnd":
-                        self._rmt = 1
-                        self._last_read_rmt = True
+            while True:
+                if not self._payload_remaining:
+                    self._next_data_header()
+                with self._transaction_lock:
+                    discard = not self._msg_type
+                    if discard or self._read_invalidated:
+                        recv_buffer.clear()
+                        saw_end = False
+                        self._read_invalidated = False
+                if discard:
+                    self._discard_pending_sync_payload()
+                    continue
+
+                termchar = self._read_payload(recv_buffer, max_len, term_byte)
+                with self._transaction_lock:
+                    # A send may have invalidated these bytes during the socket read.
+                    if self._read_invalidated:
+                        continue
+                    end = not self._payload_remaining and self._msg_type == "DataEnd"
+                    if end:
+                        saw_end = True
                         self._msg_type = ""
-                        if not suppress_end:
-                            break
-                    self._msg_type, self._payload_remaining = self._next_data_header()
-
-                # Grow the receive buffer if needed
-                start = len(recv_buffer)
-                request_size = min(self._payload_remaining, max_len - start)
-                recv_buffer.extend(b"\x00" * request_size)
-
-                if term_byte is None:
-                    # No termination character, just receive the exact number of bytes requested.
-                    receive_exact_into(
-                        self._sync,
-                        memoryview(recv_buffer)[start : start + request_size],
-                    )
-                    received = request_size
-                else:
-                    # There is a termination character, so we need to peek into the socket to check for it.
-                    peeked = self._sync.recv_into(
-                        memoryview(recv_buffer)[start : start + request_size],
-                        request_size,
-                        socket.MSG_PEEK,
-                    )
-                    if peeked == 0:
-                        raise RuntimeError("Connection was dropped by server.")
-                    term_index = recv_buffer.find(term_byte, start, start + peeked)
-                    received = term_index - start + 1 if term_index >= 0 else peeked
-                    receive_exact_into(
-                        self._sync, memoryview(recv_buffer)[start : start + received]
-                    )
-                    del recv_buffer[start + received :]
-                    self._last_read_termchar = term_index >= 0
-
-                # Update the remaining payload length after receiving data.
-                self._payload_remaining -= received
-
-                reached_end = (
-                    self._payload_remaining == 0 and self._msg_type == "DataEnd"
-                )
-                # HiSLIP DataEnd carries the END indication (RMT); VISA reads
-                # may also finish on count or termination character (§6.1.1).
-                if reached_end:
-                    self._rmt = 1
-                    self._last_read_rmt = True
-                    self._msg_type = ""
-
-                if self._last_read_termchar or (reached_end and not suppress_end):
-                    break
-
-            if len(recv_buffer) > max_len:
-                raise MemoryError("scribbled past end of recv_buffer")
-
-            return bytes(recv_buffer)
+                    if (
+                        termchar
+                        or (end and not suppress_end)
+                        or len(recv_buffer) == max_len
+                    ):
+                        self._last_read_rmt = saw_end
+                        self._last_read_termchar = termchar
+                        if saw_end:
+                            self._rmt = 1
+                        return bytes(recv_buffer)
         finally:
             with self._receive_state_lock:
                 self._receiving.clear()
 
-    def _next_data_header(self) -> Tuple[str, int]:
-        """
-        receive the next data header (either Data or DataEnd), check the
-        message_id, and return the msg_type and payload_length.
-        """
+    def _read_payload(
+        self, buffer: bytearray, max_len: int, term_byte: Optional[bytes]
+    ) -> bool:
+        """Append payload bytes, stopping at an enabled terminator."""
+        start = len(buffer)
+        size = min(self._payload_remaining, max_len - start)
+        if not size:
+            return False
+        buffer.extend(b"\x00" * size)
+        term_index = -1
+        with memoryview(buffer)[start:] as view:
+            if term_byte is not None:
+                peeked = self._sync.recv_into(view, size, socket.MSG_PEEK)
+                if not peeked:
+                    raise RuntimeError("Connection was dropped by server.")
+                term_index = buffer.find(term_byte, start, start + peeked)
+                size = term_index - start + 1 if term_index >= 0 else peeked
+            received = 0
+            while received < size:
+                n = self._sync.recv_into(view[received:size], size - received)
+                if not n:
+                    raise RuntimeError("Connection was dropped by server.")
+                received += n
+                self._payload_remaining -= n
+        del buffer[start + size :]
+        return term_index >= 0
+
+    def _next_data_header(self) -> None:
+        """Record the next payload length and validate its ID against the latest send."""
         while True:
             header = RxHeader(self._sync)
 
             if header.msg_type in ("Data", "DataEnd"):
-                # When receiving Data messages if the MessageID is not 0xffff ffff,
-                # then verify that the MessageID indicated in the Data message is
-                # the MessageID that the client sent to the server with the most
-                # recent Data, DataEND or Trigger message.
-                #
-                # If the MessageIDs do not match, the client shall clear any Data
-                # responses already buffered and discard the offending Data message
-
-                if (
-                    header.message_parameter == 0xFFFF_FFFF
-                    or header.message_parameter == self.last_message_id
-                ):
-                    break
+                with self._transaction_lock:
+                    self._payload_remaining = header.payload_length
+                    wildcard = (
+                        header.msg_type == "Data"
+                        and header.message_parameter == 0xFFFF_FFFF
+                    )
+                    self._msg_type = (
+                        header.msg_type
+                        if wildcard or header.message_parameter == self.last_message_id
+                        else ""
+                    )
+                return
 
             if header.msg_type == "Interrupted":
                 # Server sent Interrupted in response to AsyncDeviceClear.
@@ -1071,8 +1173,6 @@ class Instrument:
 
             # we're out of sync.  flush this message and continue.
             receive_flush(self._sync, header.payload_length)
-
-        return header.msg_type, header.payload_length
 
     def device_clear(self) -> None:
         self._perform_device_clear()
@@ -1309,14 +1409,26 @@ class Instrument:
         #     C->S: AsyncStatusQuery
         #     S->C: AsyncStatusResponse
         with self._status_query_lock:
-            response = self._async_channel.request(
-                "AsyncStatusQuery",
-                self._rmt,
-                self._message_id_for_async_request(),
-                expected_response="AsyncStatusResponse",
-            )
-            self._rmt = 0
-            return response.control_code
+            timeout = self._async.gettimeout()
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while True:
+                try:
+                    response = self._async_channel.request(
+                        "AsyncStatusQuery",
+                        0,
+                        0,
+                        expected_response="AsyncStatusResponse",
+                        write_frame=lambda frame: self._write_flagged_frame(
+                            self._async, frame, None
+                        ),
+                    )
+                except _RmtInFlight:
+                    # Do not tie up the async dispatcher (e.g. device clear)
+                    # while the synchronous channel owns the delivery flag.
+                    with self._transaction_lock:
+                        self._wait_for_rmt(deadline)
+                else:
+                    return response.control_code
 
     def async_device_clear(self) -> int:
         """
@@ -1345,10 +1457,11 @@ class Instrument:
         return final_feature_bitmap
 
     def _discard_pending_sync_payload(self) -> None:
-        if self._payload_remaining > 0:
-            receive_flush(self._sync, self._payload_remaining)
-            self._payload_remaining = 0
-            self._msg_type = ""
+        if not self._payload_remaining:
+            return
+        self._msg_type = ""
+        for size in _discard_chunks(self._sync, self._payload_remaining):
+            self._payload_remaining -= size
 
     def _receive_device_clear_ack(self, wait: bool) -> Optional[int]:
         self._discard_pending_sync_payload()
@@ -1375,24 +1488,82 @@ class Instrument:
 
     def trigger(self) -> None:
         """send a Trigger packet on the sync channel"""
-        self._discard_pending_sync_payload()
-        send_msg(self._sync, "Trigger", self._rmt, self._message_id)
-        self.last_message_id = self._message_id
-        self._message_id = (self._message_id + 2) & 0xFFFF_FFFF
+        self._send_transaction("Trigger")
 
     def _send_data_packet(self, payload: BytesBuffer) -> None:
         """send a Data packet on the sync channel"""
-        self._discard_pending_sync_payload()
-        send_msg(self._sync, "Data", self._rmt, self._message_id, payload)
-        self.last_message_id = self._message_id
-        self._message_id = (self._message_id + 2) & 0xFFFF_FFFF
+        self._send_transaction("Data", payload)
 
     def _send_data_end_packet(self, payload: BytesBuffer) -> None:
         """send a DataEnd packet on the sync channel"""
-        self._discard_pending_sync_payload()
-        send_msg(self._sync, "DataEnd", self._rmt, self._message_id, payload)
-        self.last_message_id = self._message_id
-        self._message_id = (self._message_id + 2) & 0xFFFF_FFFF
+        self._send_transaction("DataEnd", payload)
+
+    def _send_transaction(self, msg_type: str, payload: BytesBuffer = b"") -> None:
+        with self._sync_send_lock:
+            message_id = self._message_id
+            send_msg(
+                self._sync,
+                msg_type,
+                0,
+                message_id,
+                payload,
+                write_frame=lambda frame: self._write_flagged_frame(
+                    self._sync, frame, message_id
+                ),
+            )
+
+    def _write_flagged_frame(
+        self, sock: _ChannelSocket, frame: bytearray, message_id: Optional[int]
+    ) -> None:
+        """Claim RMT when transmission starts; publish the ID on the final byte."""
+        view = memoryview(frame)
+        timeout = sock.gettimeout()
+        deadline = None if timeout is None else time.monotonic() + timeout
+        owns_rmt = False
+
+        def write(offset: int) -> int:
+            nonlocal owns_rmt
+            with self._transaction_lock:
+                if offset == 0:
+                    if self._rmt_in_flight:
+                        if message_id is None:
+                            raise _RmtInFlight()
+                        self._wait_for_rmt(deadline)
+                    frame[3] = self._rmt
+                    if message_id is None:  # AsyncStatusQuery
+                        struct.pack_into(
+                            "!I", frame, 4, self._message_id_for_async_request()
+                        )
+                # Only this nonblocking syscall and its state changes are atomic.
+                # Waiting for socket space must not hold up reads or the other channel.
+                n = sock.send_nowait(view[offset:])
+                if offset == 0 and n and frame[3]:
+                    owns_rmt = self._rmt_in_flight = True
+                    self._rmt = 0
+                if offset + n == len(frame):
+                    if message_id is not None:
+                        self.last_message_id = message_id
+                        self._message_id = (message_id + 2) & 0xFFFF_FFFF
+                    if owns_rmt:
+                        owns_rmt = self._rmt_in_flight = False
+                        self._transaction_lock.notify_all()
+                return n
+
+        try:
+            sock.write_all(len(frame), write)
+        finally:
+            if owns_rmt:
+                with self._transaction_lock:
+                    self._rmt = 1
+                    self._rmt_in_flight = False
+                    self._transaction_lock.notify_all()
+
+    def _wait_for_rmt(self, deadline: Optional[float]) -> None:
+        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+        if not self._transaction_lock.wait_for(
+            lambda: not self._rmt_in_flight, remaining
+        ):
+            raise socket.timeout("timed out waiting for HiSLIP RMT delivery")
 
     def fatal_error(self, error: str, error_message: str = "") -> None:
         err_msg = (error_message or error).encode()

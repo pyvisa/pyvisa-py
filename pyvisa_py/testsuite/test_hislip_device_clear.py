@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from pyvisa import constants
-from pyvisa_py.protocols.hislip import Instrument, RxHeader, send_msg
+from pyvisa_py.protocols.hislip import CancellableSocket, Instrument, RxHeader, send_msg
 from pyvisa_py.tcpip import TCPIPInstrHiSLIP
 
 
@@ -62,7 +62,7 @@ def test_device_clear_discards_partially_read_message():
     server.settimeout(1)
     client.settimeout(1)
     try:
-        send_msg(server, "DataEnd", 0, 0xFFFF_FFFF, b"partial-and-remaining-payload")
+        send_msg(server, "DataEnd", 0, 0xFFFF_FF00, b"partial-and-remaining-payload")
         received_messages = []
 
         def acknowledge_device_clear():
@@ -85,6 +85,7 @@ def test_device_clear_discards_partially_read_message():
         instrument._last_read_termchar = False
         instrument._receiving = threading.Event()
         instrument._receive_state_lock = threading.Lock()
+        instrument._transaction_lock = threading.Condition()
         instrument.async_device_clear = MagicMock(return_value=0)
 
         assert instrument.receive(7) == b"partial"
@@ -105,11 +106,12 @@ def test_device_clear_discards_partially_read_message():
 
 
 def test_send_discards_partially_read_message():
-    server, client = socket.socketpair()
+    server, raw = socket.socketpair()
+    client = CancellableSocket(raw)
     server.settimeout(1)
     client.settimeout(1)
     try:
-        send_msg(server, "DataEnd", 0, 0xFFFF_FFFF, b"partial-and-remaining-payload")
+        send_msg(server, "DataEnd", 0, 0xFFFF_FF00, b"partial-and-remaining-payload")
 
         instrument = object.__new__(Instrument)
         instrument._sync = client
@@ -123,6 +125,9 @@ def test_send_discards_partially_read_message():
         instrument._last_read_termchar = False
         instrument._receiving = threading.Event()
         instrument._receive_state_lock = threading.Lock()
+        instrument._transaction_lock = threading.Condition()
+        instrument._rmt_in_flight = False
+        instrument._sync_send_lock = threading.Lock()
 
         assert instrument.receive(7) == b"partial"
         assert instrument._payload_remaining > 0
