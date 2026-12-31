@@ -1,0 +1,1 @@
+Return VI_ERROR_CONN_LOST from TCPIP SOCKET reads when the instrument closes the connection, instead of spinning until the timeout (or forever).
