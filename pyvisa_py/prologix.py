@@ -119,6 +119,17 @@ class _PrologixIntfcSession(Session):  # pylint: disable=W0223
 
         return super().write(data)
 
+    def read_oob(self, count: int) -> tuple[bytes, StatusCode]:
+        """out-of-band read (for the adapter's own replies to "++" commands)
+
+        Unlike ``read``, this never sends "++read eoi": that would address the
+        instrument to talk and use up the read the next ``read`` relies on.
+        """
+        if self.interface is None:
+            raise errors.InvalidSession()
+
+        return super().read(count)
+
     def read(self, count: int) -> tuple[bytes, StatusCode]:
         if self.interface is None:
             raise errors.InvalidSession()
@@ -403,7 +414,7 @@ class PrologixInstrSession(Session):
         with self.interface.intfc_lock:
             self.interface.gpib_addr = self.gpib_addr
             self.interface.write_oob(b"++spoll\n")
-            data, status_code = self.interface.read(32)
+            data, status_code = self.interface.read_oob(32)
 
         return (int(data), status_code)
 
