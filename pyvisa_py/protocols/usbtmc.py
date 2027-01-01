@@ -260,11 +260,9 @@ class USBRaw:
             cfg = None
 
         if cfg is None:
-            try:
-                self.usb_dev.set_configuration()
-                cfg = self.usb_dev.get_active_configuration()
-            except usb.core.USBError as e:
-                raise Exception("failed to set configuration\n %s" % e)
+            # Let USBError propagate so the session can map it (e.g. EBUSY).
+            self.usb_dev.set_configuration()
+            cfg = self.usb_dev.get_active_configuration()
 
         intf = cfg[(0, 0)]
 

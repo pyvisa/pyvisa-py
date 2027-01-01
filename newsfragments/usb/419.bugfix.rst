@@ -1,0 +1,3 @@
+Raise the original ``USBError`` instead of a bare ``Exception`` when setting
+the configuration fails while opening a USB INSTR or RAW resource, so a busy
+device is reported as a VISA resource-busy error.

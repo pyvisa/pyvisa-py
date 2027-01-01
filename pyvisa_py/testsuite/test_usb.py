@@ -47,6 +47,42 @@ def test_usb_open_error(monkeypatch, error_number):
         assert set(resource_manager.visalib.sessions) == sessions_before
 
 
+@pytest.mark.parametrize("error_number", [errno.EBUSY, errno.EIO])
+def test_usb_set_configuration_error(monkeypatch, error_number):
+    """A failed set_configuration reaches the session as the original USBError."""
+    from pyvisa_py.protocols import usbtmc
+
+    error = usb.core.USBError("Cannot set configuration", errno=error_number)
+
+    class UnconfiguredDevice:
+        def is_kernel_driver_active(self, interface):
+            return False
+
+        def get_active_configuration(self):
+            raise usb.core.USBError("Configuration not set")
+
+        def set_configuration(self):
+            raise error
+
+    monkeypatch.setattr(
+        usbtmc.USBTMC,
+        "find_devices",
+        staticmethod(lambda *a, **k: [UnconfiguredDevice()]),
+    )
+    with closing(pyvisa.ResourceManager("@py")) as resource_manager:
+        expected = (
+            pyvisa.VisaIOError if error_number == errno.EBUSY else usb.core.USBError
+        )
+
+        with pytest.raises(expected) as exc:
+            resource_manager.open_resource("USB0::0x1234::0x5678::TEST::INSTR")
+
+        if error_number == errno.EBUSY:
+            assert exc.value.error_code == StatusCode.error_resource_busy
+        else:
+            assert exc.value is error
+
+
 @pytest.mark.parametrize("resource_class", ["INSTR", "RAW"])
 @pytest.mark.parametrize(
     "open_kwargs, expected_timeout",
